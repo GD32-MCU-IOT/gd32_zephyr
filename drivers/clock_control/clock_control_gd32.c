@@ -29,10 +29,12 @@
 #define CPU_FREQ DT_PROP(DT_PATH(cpus, cpu_0), clock_frequency)
 #endif
 
+#if !defined(CPU_FREQ_IS_HCLK)
 /** AHB prescaler exponents */
 static const uint8_t ahb_exp[16] = {
 	0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 1U, 2U, 3U, 4U, 6U, 7U, 8U, 9U,
 };
+#endif
 
 /** APB1 prescaler exponents */
 static const uint8_t apb1_exp[8] = {
@@ -144,11 +146,16 @@ static int clock_control_gd32_get_rate(const struct device *dev,
 	uint16_t id = *(uint16_t *)sys;
 	uint32_t cfg;
 	uint32_t ahb_freq;
-	uint8_t psc;
+	uint8_t psc = 0U;
 
 	cfg = sys_read32(config->base + RCU_CFG0_OFFSET);
+#if defined(CPU_FREQ_IS_HCLK)
+	/* CPU_FREQ already is HCLK, so the AHB prescaler must not be applied again */
+	ahb_freq = CPU_FREQ;
+#else
 	psc = (cfg & RCU_CFG0_AHBPSC_MSK) >> RCU_CFG0_AHBPSC_POS;
 	ahb_freq = CPU_FREQ >> ahb_exp[psc];
+#endif
 
 	switch (GD32_CLOCK_ID_OFFSET(id)) {
 #if defined(CONFIG_SOC_SERIES_GD32F4XX) || defined(CONFIG_SOC_SERIES_GD32F527) || \
@@ -167,12 +174,7 @@ static int clock_control_gd32_get_rate(const struct device *dev,
 #else
 	case RCU_AHBEN_OFFSET:
 #endif
-#if defined(CPU_FREQ_IS_HCLK)
-		/* CPU_FREQ already is HCLK, so the AHB prescaler must not be applied again */
-		*rate = CPU_FREQ;
-#else
 		*rate = ahb_freq;
-#endif
 		break;
 	case RCU_APB1EN_OFFSET:
 #if !defined(CONFIG_SOC_SERIES_GD32VF103) && !defined(CONFIG_SOC_SERIES_GD32A50X) && \
