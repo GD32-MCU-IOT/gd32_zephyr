@@ -31,3 +31,7 @@
 	max-erase-time-ms = <20>;
 	page-size = <DT_SIZE_K(1)>;
 };
+
+&dmamux {
+	dma-requests = <81>;
+};
