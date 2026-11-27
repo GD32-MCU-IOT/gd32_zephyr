@@ -1,5 +1,9 @@
 .. zephyr:board:: gd32l235r_eval
 
+.. image:: img/gd32l235r_eval.webp
+   :align: center
+   :alt: GD32L235R-EVAL board
+
 Overview
 ********
 

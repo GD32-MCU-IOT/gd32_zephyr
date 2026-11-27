@@ -335,17 +335,39 @@ static int spi_gd32_configure(const struct device *dev,
 #else  /* CONFIG_SOC_SERIES_GD32H73X_75X */
 	SPI_CTL0(cfg->reg) |= SPI_MASTER;
 	SPI_CTL0(cfg->reg) &= ~SPI_TRANSMODE_BDTRANSMIT;
-#if defined(CONFIG_SOC_SERIES_GD32G5X3)
-	SPI_CTL1(cfg->reg) &= ~SPI_CTL1_DZ;
-	if (SPI_WORD_SIZE_GET(config->operation) == 8) {
-		SPI_CTL1(cfg->reg) |= SPI_FRAMESIZE_8BIT;
-		SPI_CTL1(cfg->reg) |= SPI_CTL1_BYTEN; /* Enable byte access to FIFO */
-	} else if (SPI_WORD_SIZE_GET(config->operation) == 16) {
-		SPI_CTL1(cfg->reg) |= SPI_FRAMESIZE_16BIT;
-		SPI_CTL1(cfg->reg) &= ~SPI_CTL1_BYTEN; /* Half-word access */
+#if defined(CONFIG_SOC_SERIES_GD32G5X3) || defined(CONFIG_SOC_SERIES_GD32L23X)
+#if defined(CONFIG_SOC_SERIES_GD32L23X)
+	if (cfg->reg == SPI0) {
+		uint8_t wordsz = SPI_WORD_SIZE_GET(config->operation);
+
+		if ((wordsz != 8U) && (wordsz != 16U)) {
+			return -ENOTSUP;
+		}
+#endif
+		SPI_CTL1(cfg->reg) &= ~SPI_CTL1_DZ;
+		if (SPI_WORD_SIZE_GET(config->operation) == 8) {
+			SPI_CTL1(cfg->reg) |= SPI_FRAMESIZE_8BIT;
+			SPI_CTL1(cfg->reg) |= SPI_CTL1_BYTEN;
+		} else if (SPI_WORD_SIZE_GET(config->operation) == 16) {
+			SPI_CTL1(cfg->reg) |= SPI_FRAMESIZE_16BIT;
+			SPI_CTL1(cfg->reg) &= ~SPI_CTL1_BYTEN;
+		} else {
+			return -ENOTSUP;
+		}
+#if defined(CONFIG_SOC_SERIES_GD32L23X)
 	} else {
-		return -ENOTSUP;
+		uint8_t wordsz = SPI_WORD_SIZE_GET(config->operation);
+
+		if ((wordsz != 8U) && (wordsz != 16U)) {
+			return -ENOTSUP;
+		}
+
+		SPI_CTL0(cfg->reg) &= ~SPI_CTL0_FF16;
+		if (wordsz == 16U) {
+			SPI_CTL0(cfg->reg) |= SPI_CTL0_FF16;
+		}
 	}
+#endif
 #else
 	if (SPI_WORD_SIZE_GET(config->operation) == 8) {
 		SPI_CTL0(cfg->reg) |= SPI_FRAMESIZE_8BIT;

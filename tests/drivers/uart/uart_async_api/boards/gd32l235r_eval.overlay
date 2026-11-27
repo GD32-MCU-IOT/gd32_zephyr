@@ -1,0 +1,35 @@
+/*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <zephyr/dt-bindings/dma/gd32_dma.h>
+
+/* USART1 is the console on this board, so this test uses USART0 as DUT. */
+
+&pinctrl {
+	usart0_default: usart0_default {
+		group1 {
+			pinmux = <USART0_TX_PA9>, <USART0_RX_PA10>;
+		};
+	};
+};
+
+dut: &usart0 {
+	status = "okay";
+	current-speed = <115200>;
+	pinctrl-0 = <&usart0_default>;
+	pinctrl-names = "default";
+	/* DMAMUX request IDs: USART0_TX = 51, USART0_RX = 50 */
+	dmas = <&dmamux 0 51 (GD32_DMA_PERIPH_TX | GD32_DMA_PRIORITY_HIGH)>,
+	       <&dmamux 1 50 (GD32_DMA_PERIPH_RX | GD32_DMA_PRIORITY_HIGH)>;
+	dma-names = "tx", "rx";
+};
+
+&dma0 {
+	status = "okay";
+};
+
+&dmamux {
+	status = "okay";
+};
