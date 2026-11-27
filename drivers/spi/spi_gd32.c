@@ -346,11 +346,37 @@ static int spi_gd32_configure(const struct device *dev,
 		return -ENOTSUP;
 	}
 #else
+#if defined(CONFIG_SOC_SERIES_GD32L23X)
+	if (cfg->reg == DT_REG_ADDR(DT_NODELABEL(spi0))) {
+		/* Validate before touching registers so a failed config
+		 * cannot desync the cached configuration from hardware.
+		 */
+		uint8_t wordsz = SPI_WORD_SIZE_GET(config->operation);
+
+		if ((wordsz != 8U) && (wordsz != 16U)) {
+			return -ENOTSUP;
+		}
+		SPI_CTL1(cfg->reg) &= ~SPI_CTL1_DZ;
+		if (wordsz == 8U) {
+			SPI_CTL1(cfg->reg) |= SPI_FRAMESIZE_8BIT;
+			SPI_CTL1(cfg->reg) |= SPI_CTL1_BYTEN; /* Byte access to FIFO */
+		} else {
+			SPI_CTL1(cfg->reg) |= SPI_FRAMESIZE_16BIT;
+			SPI_CTL1(cfg->reg) &= ~SPI_CTL1_BYTEN; /* Half-word access */
+		}
+	} else {
+		SPI_CTL0(cfg->reg) &= ~SPI_CTL0_FF16;
+		if (SPI_WORD_SIZE_GET(config->operation) == 16) {
+			SPI_CTL0(cfg->reg) |= SPI_CTL0_FF16;
+		}
+	}
+#else
 	if (SPI_WORD_SIZE_GET(config->operation) == 8) {
 		SPI_CTL0(cfg->reg) |= SPI_FRAMESIZE_8BIT;
 	} else {
 		SPI_CTL0(cfg->reg) |= SPI_FRAMESIZE_16BIT;
 	}
+#endif
 #endif
 	/* Reset to hardware NSS mode. */
 	SPI_CTL0(cfg->reg) &= ~SPI_CTL0_SWNSSEN;
