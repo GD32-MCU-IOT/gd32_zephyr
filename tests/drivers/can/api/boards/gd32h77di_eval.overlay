@@ -1,0 +1,13 @@
+/*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* Transceiver bitrate range used by test_set_bitrate_too_low/test_bitrate_limits. */
+&can2 {
+	can-transceiver {
+		min-bitrate = <125000>;
+		max-bitrate = <5000000>;
+	};
+};
