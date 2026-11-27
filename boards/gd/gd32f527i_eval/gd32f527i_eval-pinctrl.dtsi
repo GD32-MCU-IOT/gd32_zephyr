@@ -1,0 +1,118 @@
+/*
+ * Copyright (c) 2025 GigaDevice Semiconductor Inc.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <dt-bindings/pinctrl/gd32f527i(m-s)xx-pinctrl.h>
+
+&pinctrl {
+	usart0_default: usart0_default {
+		group1 {
+			pinmux = <USART0_TX_PA9>, <USART0_RX_PA10>;
+		};
+	};
+
+	adc0_default: adc0_default {
+		group1 {
+			pinmux = <ADC012_IN13_PC3>;
+		};
+	};
+
+	dac_default: dac_default {
+		group1 {
+			pinmux = <DAC0_OUT0_PA4>;
+		};
+	};
+
+	pwm1_default: pwm1_default {
+		group1 {
+			pinmux = <TIMER1_CH2_PB10>;
+		};
+	};
+
+	i2c0_default: i2c0_default {
+		group1 {
+			pinmux = <I2C0_SCL_PB6>, <I2C0_SDA_PB7>;
+			drive-open-drain;
+		};
+	};
+
+	i2c1_default: i2c1_default {
+		group1 {
+			pinmux = <I2C1_SCL_PB10>, <I2C1_SDA_PB11>;
+			drive-open-drain;
+		};
+	};
+
+	i2c2_default: i2c2_default {
+		group1 {
+			pinmux = <I2C2_SCL_PA8>, <I2C2_SDA_PC9>;
+			drive-open-drain;
+		};
+	};
+
+	i2c3_default: i2c3_default {
+		group1 {
+			pinmux = <I2C3_SCL_PF14>, <I2C3_SDA_PF15>;
+			drive-open-drain;
+		};
+	};
+
+	i2c4_default: i2c4_default {
+		group1 {
+			pinmux = <I2C4_SCL_PF1>, <I2C4_SDA_PF0>;
+			drive-open-drain;
+		};
+	};
+
+	i2c5_default: i2c5_default {
+		group1 {
+			pinmux = <I2C5_SCL_PF11>, <I2C5_SDA_PF12>;
+			drive-open-drain;
+		};
+	};
+
+	spi5_default: spi5_default {
+		group1 {
+			pinmux = <SPI5_SCK_PG13>, <SPI5_MOSI_PG14>,
+				 <SPI5_MISO_PG12>, <SPI5_IO2_PG10>,
+				 <SPI5_IO3_PH4>;
+		};
+	};
+
+	tli_default: tli_default {
+		group1 {
+			pinmux = <TLI_B0_PE4>, <TLI_G0_PE5>, <TLI_G1_PE6>,
+				 <TLI_DE_PF10>, <TLI_R7_PG6>, <TLI_PIXCLK_PG7>,
+				 <TLI_B2_PG10>, <TLI_B3_PG11>, <TLI_B4_PG12>,
+				 <TLI_R0_PH2>, <TLI_R1_PH3>, <TLI_R2_PH8>,
+				 <TLI_R3_PH9>, <TLI_R4_PH10>, <TLI_R5_PH11>,
+				 <TLI_R6_PH12>, <TLI_G2_PH13>, <TLI_G3_PH14>,
+				 <TLI_G4_PH15>, <TLI_G5_PI0>, <TLI_G6_PI1>,
+				 <TLI_G7_PI2>, <TLI_B4_PI4>, <TLI_B5_PI5>,
+				 <TLI_B6_PI6>, <TLI_B7_PI7>, <TLI_VSYNC_PI9>,
+				 <TLI_HSYNC_PI10>;
+			slew-rate = "max-speed-50mhz";
+		};
+	};
+
+	ckout0_default: ckout0_default {
+		group1 {
+			pinmux = <CK_OUT0_PA8>;
+			slew-rate = "max-speed-200mhz";
+		};
+	};
+
+	can0_default: can0_default {
+		group1 {
+			pinmux = <CAN0_TX_PH13>, <CAN0_RX_PI9>;
+		};
+	};
+
+	can1_default: can1_default {
+		group1 {
+			pinmux = <CAN1_TX_PB6>, <CAN1_RX_PB5>;
+		};
+	};
+};
