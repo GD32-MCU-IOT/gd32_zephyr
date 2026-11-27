@@ -16,3 +16,5 @@ supported:
   - gpio
   - uart
   - flash
+  - i2c
+  - spi
