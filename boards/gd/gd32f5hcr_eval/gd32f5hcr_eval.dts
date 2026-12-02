@@ -51,6 +51,7 @@
 		led2 = &led3;
 		led3 = &led4;
 		eeprom-0 = &eeprom0;
+		spi-flash0 = &nor_flash;
 	};
 };
 
@@ -104,21 +105,34 @@
 	dma-names = "rx", "tx";
 };
 
+/* SPI0 shares PA10/PB4 with QSPI, so it stays disabled */
 &spi0 {
-	status = "okay";
+	status = "disabled";
 	pinctrl-0 = <&spi0_default>;
 	pinctrl-names = "default";
 	cs-gpios = <&gpioa 10 GPIO_ACTIVE_LOW>;
 	dmas = <&dma1 2 3 (GD32_DMA_PERIPH_RX | GD32_DMA_PRIORITY_HIGH) 0>,
 	       <&dma1 5 3 (GD32_DMA_PERIPH_TX | GD32_DMA_PRIORITY_HIGH) 0>;
 	dma-names = "rx", "tx";
+};
+
+&qspi {
+	status = "okay";
+	pinctrl-0 = <&qspi_default>;
+	pinctrl-names = "default";
+	dmas = <&dma1 0 5 GD32_DMA_PRIORITY_HIGH 0>;
+	dma-names = "tx-rx";
 
 	nor_flash: gd25q16@0 {
-		compatible = "jedec,spi-nor";
-		size = <0x1000000>;
+		compatible = "gd,gd32-qspi-nor";
 		reg = <0>;
-		spi-max-frequency = <4000000>;
-		status = "okay";
+		size = <DT_SIZE_M(16)>;
+		qspi-max-frequency = <DT_FREQ_M(25)>;
+		spi-bus-width = <4>;
+		readoc = "READ_1_4_4";
+		writeoc = "PP_1_1_4";
+		quad-enable-requirements = "S2B1v1";
 		jedec-id = [c8 40 15];
+		status = "okay";
 	};
 };
