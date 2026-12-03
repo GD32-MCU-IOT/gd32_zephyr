@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+
+if SOC_GD32VW553
+
+config KERNEL_ENTRY
+	default "__nuclei_start"
+
+config SYS_CLOCK_HW_CYCLES_PER_SEC
+	# SystemInit(): 160 MHz core clock, mtime clocked from the core clock.
+	default 160000000
+
+config RISCV_MCAUSE_EXCEPTION_MASK
+	default 0xFFF
+
+config RISCV_SOC_INTERRUPT_INIT
+	default y
+
+config NUM_IRQS
+	# Highest vendor IRQn is PKCAU_IRQn (115); verify against the ECLIC
+	# hardware configuration (CLICINTCTLBITS/CLICINTNUM) if this changes.
+	default 116 if NUCLEI_ECLIC
+	default 16 if !NUCLEI_ECLIC
+
+config ARCH_IRQ_VECTOR_TABLE_ALIGN
+	default 512 if NUCLEI_ECLIC
+
+config RISCV_TRAP_HANDLER_ALIGNMENT
+	default 64 if NUCLEI_ECLIC && !RISCV_VECTORED_MODE
+
+config FPU
+	default y if CPU_HAS_FPU
+
+endif # SOC_GD32VW553

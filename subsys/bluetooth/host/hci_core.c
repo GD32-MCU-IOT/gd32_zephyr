@@ -4759,6 +4759,11 @@ int bt_disable(void)
 {
 	int err;
 
+	/* cmd_tx_queue and the HCI transport only exist after bt_enable(). */
+	if (!atomic_test_bit(bt_dev.flags, BT_DEV_ENABLE)) {
+		return -EALREADY;
+	}
+
 	if (atomic_test_and_set_bit(bt_dev.flags, BT_DEV_DISABLE)) {
 		return -EALREADY;
 	}

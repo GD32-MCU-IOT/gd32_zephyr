@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  GD32VW55x Bluetooth LE HCI "virtual" transport.
+
+  The BLE link-layer controller (MSDK/lib/libble_*.a, prebuilt) runs on the
+  same core as Zephyr and is driven through in-memory H4-framed HCI packets
+  (MSDK/ble/app/virtual_hci.c) instead of a physical UART/SPI/USB bus, so
+  this node has no register window of its own.
+
+compatible: "gd,gd32-bt-hci"
+
+include: bt-hci.yaml
+
+properties:
+  bt-hci-name:
+    default: "BT GD32"
+  bt-hci-bus:
+    default: "virtual"

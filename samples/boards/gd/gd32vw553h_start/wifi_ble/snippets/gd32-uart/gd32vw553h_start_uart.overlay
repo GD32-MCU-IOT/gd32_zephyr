@@ -1,0 +1,14 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Optional USART0/UART1 add-on for gd32vw553h_start; pins come from the board dts:
+ * USART0 = serial@40004800 (TX PC8, RX PA8), UART1 = serial@40004400 (TX PA4, RX PA5).
+ */
+
+&usart0 {
+	status = "okay";
+};
+
+&uart1 {
+	status = "okay";
+};

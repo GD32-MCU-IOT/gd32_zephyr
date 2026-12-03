@@ -1,0 +1,16 @@
+sample:
+  name: GD32VW553H-START WiFi + BLE shell
+common:
+  platform_allow:
+    - gd32vw553h_start
+  tags:
+    - net
+    - wifi
+    - bluetooth
+  harness: net
+tests:
+  sample.boards.gd32vw553h_start.wifi_ble:
+    extra_args: SNIPPET=gd32-ble
+  sample.boards.gd32vw553h_start.wifi_ble.all:
+    extra_args: >-
+      SNIPPET="gd32-ble;gd32-i2c;gd32-pwm;gd32-counter;gd32-uart;gd32-spi;gd32-dma;gd32-adc"

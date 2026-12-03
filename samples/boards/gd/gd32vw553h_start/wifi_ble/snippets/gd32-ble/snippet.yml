@@ -1,0 +1,5 @@
+name: gd32-ble
+boards:
+  /gd32vw553h_start.*/:
+    append:
+      EXTRA_CONF_FILE: gd32vw553h_start_ble.conf

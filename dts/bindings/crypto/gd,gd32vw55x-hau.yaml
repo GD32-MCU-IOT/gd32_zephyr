@@ -1,0 +1,19 @@
+# Copyright (c) 2026 GigaDevice Semiconductor Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+description: GigaDevice GD32VW55X HAU (Hash Acceleration Unit, SHA-224/SHA-256)
+
+compatible: "gd,gd32vw55x-hau"
+
+include: [base.yaml, reset-device.yaml]
+
+properties:
+  reg:
+    required: true
+
+  clocks:
+    required: true
+
+  resets:
+    required: true

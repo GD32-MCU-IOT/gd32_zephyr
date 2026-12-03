@@ -1,0 +1,14 @@
+# Copyright (c) 2026, GigaDevice Semiconductor Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  Flash memory binding of the GD32VW55X SoC.
+
+  The GD32VW55X executes code directly from this flash (XIP), so erase and
+  program operations must go through the mask-ROM routines via the vendor
+  SDK raw-flash API (4 KiB erase pages, 32-bit write blocks) instead of
+  direct FMC register programming.
+
+include: soc-nv-flash.yaml
+
+compatible: "gd,gd32vw55x-nv-flash"

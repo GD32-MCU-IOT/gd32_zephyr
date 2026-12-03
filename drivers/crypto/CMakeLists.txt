@@ -10,6 +10,7 @@ zephyr_library_sources_ifdef(CONFIG_CRYPTO_BFLB_SEC_ENG_SHA crypto_bflb_sec_eng_
 zephyr_library_sources_ifdef(CONFIG_CRYPTO_CC23X0 crypto_cc23x0.c)
 zephyr_library_sources_ifdef(CONFIG_CRYPTO_ESP32_AES crypto_esp32_aes.c)
 zephyr_library_sources_ifdef(CONFIG_CRYPTO_ESP32_SHA crypto_esp32_sha.c)
+zephyr_library_sources_ifdef(CONFIG_CRYPTO_GD32VW55X_HAU crypto_gd32vw55x_hau.c)
 zephyr_library_sources_ifdef(CONFIG_CRYPTO_INTEL_SHA crypto_intel_sha.c)
 zephyr_library_sources_ifdef(CONFIG_CRYPTO_IT51XXX_SHA crypto_it51xxx_sha.c)
 zephyr_library_sources_ifdef(CONFIG_CRYPTO_IT8XXX2_SHA crypto_it8xxx2_sha.c)
@@ -30,3 +31,12 @@ zephyr_library_sources_ifdef(CONFIG_CRYPTO_SMARTBOND crypto_smartbond.c)
 zephyr_library_sources_ifdef(CONFIG_CRYPTO_STM32 crypto_stm32.c)
 zephyr_library_sources_ifdef(CONFIG_CRYPTO_STM32_HASH crypto_stm32_hash.c)
 # zephyr-keep-sorted-stop
+
+if(CONFIG_CRYPTO_GD32VW55X_PKCAU_P256)
+  zephyr_library_sources(crypto_gd32vw55x_pkcau_p256.c)
+  zephyr_library_include_directories(${ZEPHYR_TF_PSA_CRYPTO_MODULE_DIR}/drivers/p256-m/p256-m)
+  # Redirect p256-m's calls into the PKCAU implementation; __real_* keeps the software.
+  foreach(fn p256_gen_keypair p256_public_from_private p256_ecdsa_sign p256_ecdsa_verify)
+    zephyr_link_libraries(-Wl,--wrap=${fn})
+  endforeach()
+endif()

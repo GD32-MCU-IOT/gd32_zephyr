@@ -1,0 +1,9 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Optional I2C add-on for gd32vw553h_start; pins come from the board dts.
+ */
+
+&i2c0 {
+	status = "okay";
+};

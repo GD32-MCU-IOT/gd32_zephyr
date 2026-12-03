@@ -1,0 +1,6 @@
+board:
+  name: gd32vw553h_start
+  full_name: GD32VW553H-START
+  vendor: gd
+  socs:
+    - name: gd32vw553

@@ -24,6 +24,14 @@ LOG_MODULE_REGISTER(counter_gd32_timer);
 #define TIMER_FLAG_CH(ch) (TIMER_FLAG_CH0 << ch)
 #define TIMER_INT_ALL	  (0xFFu)
 
+#if defined(CONFIG_SOC_SERIES_GD32VW55X)
+#define TIMER_IRQ_SET_PENDING(irq) ECLIC_SetPendingIRQ((IRQn_Type)(irq))
+#define TIMER_IRQ_GET_PENDING(irq) ((uint32_t)ECLIC_GetPendingIRQ((IRQn_Type)(irq)))
+#else
+#define TIMER_IRQ_SET_PENDING(irq) NVIC_SetPendingIRQ(irq)
+#define TIMER_IRQ_GET_PENDING(irq) NVIC_GetPendingIRQ(irq)
+#endif
+
 struct counter_gd32_ch_data {
 	counter_alarm_callback_t callback;
 	void *user_data;
@@ -462,43 +470,42 @@ static DEVICE_API(counter, counter_api) = {
 	.get_freq = counter_gd32_timer_get_freq,
 };
 
-#define TIMER_IRQ_CONFIG(n)                                                    \
-	static void irq_config_##n(const struct device *dev)                   \
-	{                                                                      \
-		IRQ_CONNECT(DT_INST_IRQ_BY_NAME(n, global, irq),               \
-			    DT_INST_IRQ_BY_NAME(n, global, priority),          \
-			    irq_handler, DEVICE_DT_INST_GET(n), 0);            \
-		irq_enable(DT_INST_IRQ_BY_NAME(n, global, irq));               \
-	}                                                                      \
-	static void set_irq_pending_##n(void)                                  \
-	{                                                                      \
-		(NVIC_SetPendingIRQ(DT_INST_IRQ_BY_NAME(n, global, irq)));     \
-	}                                                                      \
-	static uint32_t get_irq_pending_##n(void)                              \
-	{                                                                      \
-		return NVIC_GetPendingIRQ(                                     \
-			DT_INST_IRQ_BY_NAME(n, global, irq));                  \
+#define TIMER_IRQ_CONFIG(n)                                                                        \
+	static void irq_config_##n(const struct device *dev)                                       \
+	{                                                                                          \
+		IRQ_CONNECT(DT_INST_IRQ_BY_NAME(n, global, irq),                                   \
+			    DT_INST_IRQ_BY_NAME(n, global, priority), irq_handler,                 \
+			    DEVICE_DT_INST_GET(n), 0);                                             \
+		irq_enable(DT_INST_IRQ_BY_NAME(n, global, irq));                                   \
+	}                                                                                          \
+	static void set_irq_pending_##n(void)                                                      \
+	{                                                                                          \
+		(TIMER_IRQ_SET_PENDING(DT_INST_IRQ_BY_NAME(n, global, irq)));                      \
+	}                                                                                          \
+	static uint32_t get_irq_pending_##n(void)                                                  \
+	{                                                                                          \
+		return TIMER_IRQ_GET_PENDING(DT_INST_IRQ_BY_NAME(n, global, irq));                 \
 	}
 
-#define TIMER_IRQ_CONFIG_ADVANCED(n)                                           \
-	static void irq_config_##n(const struct device *dev)                   \
-	{                                                                      \
-		IRQ_CONNECT((DT_INST_IRQ_BY_NAME(n, up, irq)),                 \
-			    (DT_INST_IRQ_BY_NAME(n, up, priority)),            \
-			    irq_handler, (DEVICE_DT_INST_GET(n)), 0);          \
-		irq_enable((DT_INST_IRQ_BY_NAME(n, up, irq)));                 \
-		IRQ_CONNECT((DT_INST_IRQ_BY_NAME(n, cc, irq)),                 \
-			    (DT_INST_IRQ_BY_NAME(n, cc, priority)),            \
-			    irq_handler, (DEVICE_DT_INST_GET(n)), 0);          \
-		irq_enable((DT_INST_IRQ_BY_NAME(n, cc, irq)));                 \
-	}                                                                      \
-	static void set_irq_pending_##n(void)                                  \
-	{                                                                      \
-		(NVIC_SetPendingIRQ(DT_INST_IRQ_BY_NAME(n, cc, irq)));         \
-	}                                                                      \
-	static uint32_t get_irq_pending_##n(void)                              \
-	{                                                                      \
-		return NVIC_GetPendingIRQ(DT_INST_IRQ_BY_NAME(n, cc, irq));    \
+#define TIMER_IRQ_CONFIG_ADVANCED(n)                                                               \
+	static void irq_config_##n(const struct device *dev)                                       \
+	{                                                                                          \
+		IRQ_CONNECT((DT_INST_IRQ_BY_NAME(n, up, irq)),                                     \
+			    (DT_INST_IRQ_BY_NAME(n, up, priority)), irq_handler,                   \
+			    (DEVICE_DT_INST_GET(n)), 0);                                           \
+		irq_enable((DT_INST_IRQ_BY_NAME(n, up, irq)));                                     \
+		IRQ_CONNECT((DT_INST_IRQ_BY_NAME(n, cc, irq)),                                     \
+			    (DT_INST_IRQ_BY_NAME(n, cc, priority)), irq_handler,                   \
+			    (DEVICE_DT_INST_GET(n)), 0);                                           \
+		irq_enable((DT_INST_IRQ_BY_NAME(n, cc, irq)));                                     \
+	}                                                                                          \
+	static void set_irq_pending_##n(void)                                                      \
+	{                                                                                          \
+		(TIMER_IRQ_SET_PENDING(DT_INST_IRQ_BY_NAME(n, cc, irq)));                          \
+	}                                                                                          \
+	static uint32_t get_irq_pending_##n(void)                                                  \
+	{                                                                                          \
+		return TIMER_IRQ_GET_PENDING(DT_INST_IRQ_BY_NAME(n, cc, irq));                     \
 	}
 
 #define GD32_TIMER_INIT(n)                                                     \
@@ -529,4 +536,9 @@ static DEVICE_API(counter, counter_api) = {
 			      PRE_KERNEL_1, CONFIG_COUNTER_INIT_PRIORITY,      \
 			      &counter_api);
 
-DT_INST_FOREACH_STATUS_OKAY(GD32_TIMER_INIT);
+/* A timer whose pwm child is enabled is owned by the PWM driver. */
+#define GD32_TIMER_INIT_IF_NOT_PWM(n)                                                              \
+	COND_CODE_1(DT_NODE_HAS_STATUS_OKAY(DT_INST_CHILD(n, pwm)), (),         \
+		    (GD32_TIMER_INIT(n)))
+
+DT_INST_FOREACH_STATUS_OKAY(GD32_TIMER_INIT_IF_NOT_PWM);

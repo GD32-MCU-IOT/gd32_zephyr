@@ -1,0 +1,11 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Optional counter add-on for gd32vw553h_start. TIMER5 is a basic timer
+ * (no channels): top/periodic only.
+ */
+
+&timer5 {
+	status = "okay";
+	prescaler = <159>;
+};

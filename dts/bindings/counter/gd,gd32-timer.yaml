@@ -36,3 +36,9 @@ properties:
     description: |
       Indicates if timer has advanced features. Such features include break
       inputs, dead-time insertion, etc.
+
+  has-break:
+    type: boolean
+    description: |
+      Indicates a non-advanced timer that still has the break/complementary
+      output stage (CCHP register), so channel outputs need POEN set.

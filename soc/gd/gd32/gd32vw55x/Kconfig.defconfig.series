@@ -1,0 +1,44 @@
+# SPDX-License-Identifier: Apache-2.0
+
+if SOC_SERIES_GD32VW55X
+
+rsource "Kconfig.defconfig.gd32*"
+
+# Enable FLASH_LOAD_OFFSET support so boards can link the image at their
+# zephyr,code-partition (CONFIG_USE_DT_CODE_PARTITION), e.g. after a vendor MBL.
+config HAS_FLASH_LOAD_OFFSET
+	default y
+
+# mbedTLS allocates from the SoC heap (gd32_heap.c), so keep key
+# material dynamic instead of ~38 KB of static slot buffers.
+config MBEDTLS_PSA_STATIC_KEY_SLOTS
+	default n
+
+if GD32VW55X_WIRELESS_COMMON
+
+# Vendor WiFi/BLE libraries use the FPU from several task contexts.
+config FPU_SHARING
+	default y
+
+# Deferred-log MPSC buffer got corrupted during WiFi bring-up.
+choice LOG_MODE
+	default LOG_MODE_IMMEDIATE
+endchoice
+
+endif # GD32VW55X_WIRELESS_COMMON
+
+# Threads below call into the deep vendor TX chain; upstream defaults overflow.
+if WIFI_GD32
+
+config SYSTEM_WORKQUEUE_STACK_SIZE
+	default 4096
+
+config NET_MGMT_EVENT_STACK_SIZE
+	default 4096
+
+config NET_SOCKETS_SERVICE_STACK_SIZE
+	default 8192
+
+endif # WIFI_GD32
+
+endif # SOC_SERIES_GD32VW55X

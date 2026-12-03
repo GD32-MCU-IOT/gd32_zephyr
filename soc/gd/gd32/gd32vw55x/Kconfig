@@ -1,0 +1,65 @@
+# GD32VW55x SOC implementation
+
+# SPDX-License-Identifier: Apache-2.0
+
+config SOC_SERIES_GD32VW55X
+	select RISCV
+	select RISCV_PRIVILEGED
+	select RISCV_ISA_RV32I
+	select RISCV_ISA_EXT_M
+	select RISCV_ISA_EXT_A
+	select RISCV_ISA_EXT_C
+	select RISCV_ISA_EXT_F
+	select RISCV_ISA_EXT_ZICSR
+	select RISCV_ISA_EXT_ZIFENCEI
+	select CPU_HAS_FPU
+	select RISCV_HAS_CLIC
+	select RISCV_SOC_HAS_GP_RELATIVE_ADDRESSING
+	select RISCV_SOC_CONTEXT_SAVE
+	select INCLUDE_RESET_VECTOR
+	select GD32_HAS_AF_PINMUX
+	select GD32_HAS_IRC_32K
+	select XIP
+	select SOC_EARLY_INIT_HOOK
+	help
+	  GigaDevice GD32VW55x: Nuclei RISC-V core (rv32imafc) with an ECLIC
+	  interrupt controller. The vendor SDK also reports a Nuclei-specific
+	  DSP ISA extension (__RISCV_FEATURE_DSP=1) that has no matching
+	  RISCV_ISA_EXT_* option in Zephyr yet, so it is intentionally left
+	  unselected here.
+
+# Selected by drivers/wifi/gd32 and/or drivers/bluetooth/hci/hci_gd32.c --
+# never enable directly.
+config GD32VW55X_WIRELESS_COMMON
+	bool
+	select THREAD_CUSTOM_DATA
+	select THREAD_STACK_INFO
+	select DYNAMIC_THREAD
+	select DYNAMIC_THREAD_ALLOC
+	select NET_SOCKETS if GD32VW55X_WIRELESS_COMMON_NEEDS_SOCKETS
+	help
+	  Shared Zephyr-side sys_*/dbg_* abstraction (gd32_rtos_shim.c,
+	  gd32_dbg_shim.c) consumed by both the prebuilt WiFi
+	  (MSDK/lib/libwifi.a, macsw/import/rtos_import.h) and Bluetooth
+	  (MSDK/lib/libble_*.a, blesw/src/export/ble_export.h) vendor
+	  libraries. Kept as a single copy at the SoC layer so enabling both
+	  drivers at once does not produce duplicate sys_* symbols.
+
+config GD32VW55X_WIRELESS_COMMON_NEEDS_SOCKETS
+	bool
+	help
+	  Selected by WIFI_GD32 only (its lwip_import.h control-plane sockets
+	  need CONFIG_NET_SOCKETS); kept separate so a Bluetooth-only build
+	  does not have to pull in the full networking subsystem.
+
+config GD32VW55X_WIRELESS_TASK_BASE_PRIO
+	int "Zephyr priority mapped to vendor task priority 0"
+	depends on GD32VW55X_WIRELESS_COMMON
+	default 10
+	help
+	  The vendor sys_task_create()/os_task_create() priority follows the
+	  FreeRTOS convention (bigger number = higher priority). Zephyr uses
+	  the opposite convention (smaller/negative number = higher
+	  priority), so the vendor priority is remapped as
+	  (GD32VW55X_WIRELESS_TASK_BASE_PRIO - vendor_priority) and clamped to
+	  a valid Zephyr priority.

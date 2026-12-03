@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  GD32VW55x integrated Wi-Fi 6 radio/MAC. Driven through the prebuilt
+  MSDK/lib/libwifi.a library (see drivers/wifi/gd32); this node only exists
+  to reserve the register window/IRQs and gate Kconfig (DT_HAS_GD_GD32_WIFI_ENABLED).
+
+compatible: "gd,gd32-wifi"
+
+include: base.yaml
+
+properties:
+  reg:
+    required: true
+
+  interrupts:
+    required: true

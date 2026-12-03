@@ -1,0 +1,9 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* Everything is driven from the shell (wifi/net/bt and peripheral commands). */
+int main(void)
+{
+	return 0;
+}
