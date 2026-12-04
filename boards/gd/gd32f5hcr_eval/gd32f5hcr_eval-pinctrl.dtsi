@@ -25,4 +25,13 @@
 				 <SPI0_MISO_PB4>;
 		};
 	};
+
+	qspi_default: qspi_default {
+		group1 {
+			pinmux = <QSPI_SCK_PA9>, <QSPI_CSN_PA10>,
+				 <QSPI_IO0_PA11>, <QSPI_IO1_PA12>,
+				 <QSPI_IO2_PB3>, <QSPI_IO3_PB4>;
+			slew-rate = "max-speed-50mhz";
+		};
+	};
 };

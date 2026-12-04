@@ -167,6 +167,7 @@ zephyr_library_sources_ifdef(CONFIG_USE_GD32_IREF     ${gd32_std_src_dir}/${CONF
 zephyr_library_sources_ifdef(CONFIG_USE_GD32_MISC     ${gd32_std_src_dir}/${CONFIG_SOC_SERIES}_misc.c)
 zephyr_library_sources_ifdef(CONFIG_USE_GD32_OSPI     ${gd32_std_src_dir}/${CONFIG_SOC_SERIES}_ospim.c)
 zephyr_library_sources_ifdef(CONFIG_USE_GD32_OSPI     ${gd32_std_src_dir}/${CONFIG_SOC_SERIES}_ospi.c)
+zephyr_library_sources_ifdef(CONFIG_USE_GD32_QSPI     ${gd32_std_src_dir}/${CONFIG_SOC_SERIES}_qspi.c)
 zephyr_library_sources_ifdef(CONFIG_USE_GD32_PKCAU    ${gd32_std_src_dir}/${CONFIG_SOC_SERIES}_pkcau.c)
 zephyr_library_sources_ifdef(CONFIG_USE_GD32_PMU      ${gd32_std_src_dir}/${CONFIG_SOC_SERIES}_pmu.c)
 zephyr_library_sources_ifdef(CONFIG_USE_GD32_POC      ${gd32_std_src_dir}/${CONFIG_SOC_SERIES}_poc.c)
