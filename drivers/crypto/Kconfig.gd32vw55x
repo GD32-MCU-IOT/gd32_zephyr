@@ -1,0 +1,29 @@
+# GD32VW55X HAU configuration
+
+config CRYPTO_GD32VW55X_HAU
+	bool "GigaDevice GD32VW55X HAU (SHA-224/SHA-256) driver"
+	default y
+	depends on DT_HAS_GD_GD32VW55X_HAU_ENABLED
+	select RESET
+	help
+	  Enable the driver for the GD32VW55X Hash Acceleration Unit.
+	  A multipart (hash_update) operation owns the engine until it is
+	  finished with hash_compute() or the session is freed.
+
+config CRYPTO_GD32VW55X_HAU_MAX_SESSION
+	int "Maximum number of concurrent HAU sessions"
+	default 2
+	depends on CRYPTO_GD32VW55X_HAU
+
+config CRYPTO_GD32VW55X_PKCAU_P256
+	bool "GigaDevice GD32VW55X PKCAU acceleration for P-256 (PSA p256-m)"
+	default y
+	depends on DT_HAS_GD_GD32VW55X_PKCAU_ENABLED
+	depends on MBEDTLS_PSA_P256M_DRIVER_ENABLED
+	select RESET
+	help
+	  Run the p256-m ECDSA sign/verify, key generation and public key
+	  derivation on the PKCAU. The p256-m functions are redirected with
+	  the linker option --wrap; on any hardware problem (engine busy,
+	  timeout, error flag, A-cut silicon for ECDSA) the call falls back
+	  to the original p256-m software through __real_p256_*.

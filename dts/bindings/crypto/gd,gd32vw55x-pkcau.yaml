@@ -1,0 +1,19 @@
+# Copyright (c) 2026 GigaDevice Semiconductor Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+description: GigaDevice GD32VW55X PKCAU (Public Key Cryptographic Acceleration Unit)
+
+compatible: "gd,gd32vw55x-pkcau"
+
+include: [base.yaml, reset-device.yaml]
+
+properties:
+  reg:
+    required: true
+
+  clocks:
+    required: true
+
+  resets:
+    required: true

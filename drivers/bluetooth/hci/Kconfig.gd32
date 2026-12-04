@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+
+if BT_GD32
+
+choice BT_GD32_LIB
+	prompt "Controller library variant"
+	default BT_GD32_LIB_MAX
+
+config BT_GD32_LIB_MAX
+	bool "libble_max.a (more features/RAM)"
+
+config BT_GD32_LIB_MIN
+	bool "libble_min.a (reduced RAM footprint)"
+	depends on !BT_CENTRAL && !BT_OBSERVER
+	help
+	  Peripheral/broadcaster only, single connection.
+
+endchoice # BT_GD32_LIB
+
+config BT_GD32_DEEP_SLEEP
+	bool "Allow the BLE controller to enter deep sleep"
+	default y
+	help
+	  When idle, the controller powers down the BLE core between radio
+	  events and is woken by the 32 kHz low-power timer or an external
+	  wakeup. Disable to keep the BLE core powered at all times (higher
+	  power draw, useful for debugging timing or power-status issues).
+
+endif # BT_GD32

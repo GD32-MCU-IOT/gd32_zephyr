@@ -1,0 +1,52 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Optional PWM add-on for gd32vw553h_start; pins come from the board dts:
+ * PWM0 = TIMER0 CH3 (PB12), PWM1 = TIMER1 CH0 (PA0), PWM2 = TIMER2 CH3 (PB2),
+ * PWM3 = TIMER15 CH0 (PB13), PWM4 = TIMER16 CH0 (PB0).
+ */
+
+/* 16-bit timers: 160 MHz / 160 = 1 MHz count, max period ~65 ms */
+&timer0 {
+	status = "okay";
+	prescaler = <159>;
+};
+
+&pwm0 {
+	status = "okay";
+};
+
+&timer1 {
+	status = "okay";
+};
+
+&pwm1 {
+	status = "okay";
+};
+
+&timer2 {
+	status = "okay";
+	prescaler = <159>;
+};
+
+&pwm2 {
+	status = "okay";
+};
+
+&timer15 {
+	status = "okay";
+	prescaler = <159>;
+};
+
+&pwm3 {
+	status = "okay";
+};
+
+&timer16 {
+	status = "okay";
+	prescaler = <159>;
+};
+
+&pwm4 {
+	status = "okay";
+};

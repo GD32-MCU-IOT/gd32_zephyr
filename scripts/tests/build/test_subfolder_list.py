@@ -30,16 +30,16 @@ def mkdirs(name_sfxs_range):
 
 def assert_out_file_has(dir_names):
     """Assert that out file has names of directories"""
-    for dir_name in open(OUT_FILE).readlines():
-        dir_name = dir_name.strip()
-        assert dir_name in dir_names
+    with open(OUT_FILE) as out_file:
+        for dir_name in out_file:
+            assert dir_name.strip() in dir_names
 
 
 def test_subfolder_list(tmpdir):
     """Test subfolder list is correct"""
     tmpdir.chdir()
     dir_names = mkdirs(range(5))
-    iut_dir_names = iut.get_subfolder_list((str(tmpdir)))
+    iut_dir_names = iut.get_subfolder_list(str(tmpdir))
     assert dir_names == iut_dir_names
 
 
@@ -55,10 +55,11 @@ def test_links(tmpdir):
 
     expect_links = []
     for i in dirs_range:
-        expect_links.append("%s_%s%d" % (dirs_dir, DIR_NAME_PREFIX, i))
+        expect_links.append(f"{dirs_dir}_{DIR_NAME_PREFIX}{i}")
     for i in subdirs_range:
-        expect_links.append("%s_%s%d_%s%d" % (
-            dirs_dir, DIR_NAME_PREFIX, subdirs_parent_sfx, DIR_NAME_PREFIX, i))
+        expect_links.append(
+            f"{dirs_dir}_{DIR_NAME_PREFIX}{subdirs_parent_sfx}_{DIR_NAME_PREFIX}{i}"
+        )
 
     tmpdir.mkdir(dirs_dir)
     os.chdir(dirs_dir)

@@ -1,0 +1,10 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Optional SPI add-on for gd32vw553h_start; pins come from the board dts:
+ * SCK=PA11, MISO=PA10, MOSI=PA9, NSS=PA12 (hardware NSS).
+ */
+
+&spi0 {
+	status = "okay";
+};

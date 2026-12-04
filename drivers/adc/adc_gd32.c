@@ -17,7 +17,9 @@
 #include <zephyr/irq.h>
 
 #include <gd32_adc.h>
+#ifdef CONFIG_SOC_SERIES_GD32F3X0
 #include <gd32_rcu.h>
+#endif
 
 #define ADC_CONTEXT_USES_KERNEL_TIMER
 #include "adc_context.h"
@@ -67,10 +69,24 @@ LOG_MODULE_REGISTER(adc_gd32, CONFIG_ADC_LOG_LEVEL);
 #define ADC_RDATA(adc0)		REG32((adc0) + 0x0000004CU)
 #endif
 
+#if defined(CONFIG_SOC_SERIES_GD32VW55X)
+#define SPT_WIDTH   4U
+#define SAMPT1_SIZE 8U
+#else
 #define SPT_WIDTH	3U
 #define SAMPT1_SIZE	10U
+#endif
 
-#if defined(CONFIG_SOC_SERIES_GD32F4XX)
+#if defined(CONFIG_SOC_SERIES_GD32VW55X)
+#define SMP_TIME(x)     ADC_SAMPLETIME_##x##POINT5
+/* 55.5 cycles, as in the vendor examples; 1.5 is too short for the internal channels. */
+#define SMP_DEFAULT_IDX 4U
+
+static const uint16_t acq_time_tbl[] = {2, 3, 15, 28, 56, 84, 112, 144, 480};
+static const uint32_t table_samp_time[] = {SMP_TIME(1),   SMP_TIME(2),   SMP_TIME(14),
+					   SMP_TIME(27),  SMP_TIME(55),  SMP_TIME(83),
+					   SMP_TIME(111), SMP_TIME(143), SMP_TIME(479)};
+#elif defined(CONFIG_SOC_SERIES_GD32F4XX)
 #define SMP_TIME(x)	ADC_SAMPLETIME_##x
 
 static const uint16_t acq_time_tbl[8] = {3, 15, 28, 56, 84, 112, 144, 480};
@@ -126,6 +142,10 @@ static const uint32_t table_samp_time[] = {
 	SMP_TIME(71),
 	SMP_TIME(239)
 };
+#endif
+
+#ifndef SMP_DEFAULT_IDX
+#define SMP_DEFAULT_IDX 0U
 #endif
 
 struct adc_gd32_config {
@@ -192,6 +212,10 @@ static void adc_context_update_buffer_pointer(struct adc_context *ctx,
 
 static inline void adc_gd32_calibration(const struct adc_gd32_config *cfg)
 {
+#if defined(CONFIG_SOC_SERIES_GD32VW55X)
+	/* No self-calibration (CLB/RSTCLB) on this ADC. */
+	ARG_UNUSED(cfg);
+#else
 	ADC_CTL1(cfg->reg) |= ADC_CTL1_RSTCLB;
 	/* Wait for calibration registers initialized. */
 	while (ADC_CTL1(cfg->reg) & ADC_CTL1_RSTCLB) {
@@ -201,12 +225,13 @@ static inline void adc_gd32_calibration(const struct adc_gd32_config *cfg)
 	/* Wait for calibration complete. */
 	while (ADC_CTL1(cfg->reg) & ADC_CTL1_CLB) {
 	}
+#endif
 }
 
 static int adc_gd32_configure_sampt(const struct adc_gd32_config *cfg,
 				    uint8_t channel, uint16_t acq_time)
 {
-	uint8_t index = 0, offset;
+	uint8_t index = SMP_DEFAULT_IDX, offset;
 
 	if (acq_time != ADC_ACQ_TIME_DEFAULT) {
 		/* Acquisition time unit is adc clock cycle. */
@@ -214,13 +239,14 @@ static int adc_gd32_configure_sampt(const struct adc_gd32_config *cfg,
 			return -EINVAL;
 		}
 
-		for ( ; index < ARRAY_SIZE(acq_time_tbl); index++) {
+		for (index = 0; index < ARRAY_SIZE(acq_time_tbl); index++) {
 			if (ADC_ACQ_TIME_VALUE(acq_time) <= acq_time_tbl[index]) {
 				break;
 			}
 		}
 
-		if (ADC_ACQ_TIME_VALUE(acq_time) != acq_time_tbl[index]) {
+		if (index == ARRAY_SIZE(acq_time_tbl) ||
+		    ADC_ACQ_TIME_VALUE(acq_time) != acq_time_tbl[index]) {
 			return -ENOTSUP;
 		}
 	}
@@ -298,9 +324,8 @@ static int adc_gd32_start_read(const struct device *dev,
 		return -EINVAL;
 	}
 
-#if defined(CONFIG_SOC_SERIES_GD32F4XX) || \
-	defined(CONFIG_SOC_SERIES_GD32F3X0) || \
-	defined(CONFIG_SOC_SERIES_GD32L23X)
+#if defined(CONFIG_SOC_SERIES_GD32F4XX) || defined(CONFIG_SOC_SERIES_GD32F3X0) ||                  \
+	defined(CONFIG_SOC_SERIES_GD32L23X) || defined(CONFIG_SOC_SERIES_GD32VW55X)
 	ADC_CTL0(cfg->reg) &= ~ADC_CTL0_DRES;
 	ADC_CTL0(cfg->reg) |= CTL0_DRES(resolution_id);
 #elif defined(CONFIG_SOC_SERIES_GD32F403) || \
@@ -387,6 +412,12 @@ static int adc_gd32_init(const struct device *dev)
 
 	(void)reset_line_toggle_dt(&cfg->reset);
 
+#ifdef CONFIG_SOC_SERIES_GD32VW55X
+	/* PCLK2/6 as in the vendor examples; TSVREN routes temp sensor/Vrefint to CH9/CH10. */
+	ADC_CCTL(cfg->reg) =
+		(ADC_CCTL(cfg->reg) & ~ADC_CCTL_ADCCK) | ADC_ADCCK_PCLK2_DIV6 | ADC_CCTL_TSVREN;
+#endif
+
 #if defined(CONFIG_SOC_SERIES_GD32F403) || \
 	defined(CONFIG_SOC_SERIES_GD32VF103) || \
 	defined(CONFIG_SOC_SERIES_GD32F3X0) || \
@@ -406,6 +437,11 @@ static int adc_gd32_init(const struct device *dev)
 
 	/* Enable ADC */
 	ADC_CTL1(cfg->reg) |= ADC_CTL1_ADCON;
+
+#ifdef CONFIG_SOC_SERIES_GD32VW55X
+	/* Power-up stabilization, vendor examples wait 1 ms after ADCON. */
+	k_busy_wait(1000);
+#endif
 
 	adc_gd32_calibration(cfg);
 

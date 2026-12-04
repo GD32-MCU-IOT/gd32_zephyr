@@ -22,13 +22,37 @@
 #include <zephyr/net/mqtt.h>
 #include <zephyr/net/tls_credentials.h>
 #include <zephyr/data/json.h>
+#include <zephyr/init.h>
+#include <zephyr/kernel.h>
 #include <zephyr/random/random.h>
+#include <zephyr/shell/shell.h>
 #include <zephyr/logging/log.h>
 #include "net_sample_common.h"
 
+#if !defined(CONFIG_POSIX_API)
+/* Boards whose toolchain lacks a full multithreaded libc cannot enable
+ * POSIX_API (-> POSIX_DEVICE_IO -> REQUIRES_FULL_LIBC), which provides the
+ * unprefixed POSIX names. Alias the few calls this sample makes to the
+ * native zsock_ forms; struct pollfd and the POLL* constants are already
+ * mapped by <zephyr/posix/poll.h>.
+ */
+#define close        zsock_close
+#define poll         zsock_poll
+#define getaddrinfo  zsock_getaddrinfo
+#define freeaddrinfo zsock_freeaddrinfo
+#define inet_ntop    net_addr_ntop
+#endif
 
-#if defined(CONFIG_MBEDTLS_MEMORY_DEBUG)
-#include <mbedtls/memory_buffer_alloc.h>
+#if defined(CONFIG_MINIMAL_LIBC)
+/* The minimal libc ships strncasecmp() but not strcasecmp(); the net shell's
+ * dns command (NET_SHELL + DNS_RESOLVER) needs the latter.
+ */
+#include <strings.h>
+
+int strcasecmp(const char *a, const char *b)
+{
+	return strncasecmp(a, b, (size_t)-1);
+}
 #endif
 
 LOG_MODULE_REGISTER(aws, LOG_LEVEL_DBG);
@@ -58,6 +82,20 @@ static const char mqtt_client_name[] = CONFIG_AWS_THING_NAME;
 static uint32_t messages_received_counter;
 static bool do_publish;	  /* Trigger client to publish */
 static bool do_subscribe; /* Trigger client to subscribe */
+
+#if defined(CONFIG_SHELL)
+/* aws_pub shell command staging buffers (see the bottom of this file). */
+#define SHELL_PUB_TOPIC_MAX   64
+#define SHELL_PUB_PAYLOAD_MAX 256
+
+static char shell_pub_topic[SHELL_PUB_TOPIC_MAX];
+static char shell_pub_payload[SHELL_PUB_PAYLOAD_MAX];
+static volatile bool do_shell_pub;
+
+static char shell_sub_topic[SHELL_PUB_TOPIC_MAX];
+static volatile bool do_shell_sub;
+static uint16_t shell_sub_mid = 2u; /* message id 1 is the startup subscribe */
+#endif
 
 #if (CONFIG_AWS_MQTT_PORT == 443 && !defined(CONFIG_MQTT_LIB_WEBSOCKET))
 static const char * const alpn_list[] = {"x-amzn-mqtt-ca"};
@@ -101,21 +139,20 @@ exit:
 	return ret;
 }
 
-static int subscribe_topic(void)
+static int subscribe_topic(const char *topic, uint16_t message_id)
 {
 	int ret;
 	struct mqtt_topic topics[] = {{
-		.topic = {.utf8 = CONFIG_AWS_SUBSCRIBE_TOPIC,
-			  .size = strlen(CONFIG_AWS_SUBSCRIBE_TOPIC)},
+		.topic = {.utf8 = topic, .size = strlen(topic)},
 		.qos = CONFIG_AWS_QOS,
 	}};
 	const struct mqtt_subscription_list sub_list = {
 		.list = topics,
 		.list_count = ARRAY_SIZE(topics),
-		.message_id = 1u,
+		.message_id = message_id,
 	};
 
-	LOG_INF("Subscribing to %hu topic(s)", sub_list.list_count);
+	LOG_INF("Subscribing to topic \"%s\"", topic);
 
 	ret = mqtt_subscribe(&client_ctx, &sub_list);
 	if (ret != 0) {
@@ -177,6 +214,7 @@ static ssize_t handle_published_message(const struct mqtt_publish_param *pub)
 	}
 
 	if (!discarded) {
+		LOG_INF("Payload: %.*s", (int)message_size, (const char *)buffer);
 		LOG_HEXDUMP_DBG(buffer, MIN(message_size, 256u), "Received payload:");
 	}
 
@@ -384,6 +422,10 @@ void aws_client_loop(void)
 
 	for (;;) {
 		timeout = mqtt_keepalive_time_left(&client_ctx);
+#if defined(CONFIG_SHELL)
+		/* Bound the poll so a pending aws_pub request goes out promptly. */
+		timeout = MIN(timeout, 100);
+#endif
 		rc = poll(&fds, 1u, timeout);
 		if (rc >= 0) {
 			if (fds.revents & POLLIN) {
@@ -414,9 +456,26 @@ void aws_client_loop(void)
 			publish();
 		}
 
+#if defined(CONFIG_SHELL)
+		if (do_shell_pub) {
+			publish_message(shell_pub_topic, strlen(shell_pub_topic),
+					(uint8_t *)shell_pub_payload, strlen(shell_pub_payload));
+			/* Release the doorbell only after the buffers have been
+			 * consumed: the shell handler rejects new requests with
+			 * EBUSY while it is set, so this serializes vs strcpy.
+			 */
+			do_shell_pub = false;
+		}
+
+		if (do_shell_sub) {
+			subscribe_topic(shell_sub_topic, shell_sub_mid++);
+			do_shell_sub = false;
+		}
+#endif
+
 		if (do_subscribe) {
 			do_subscribe = false;
-			subscribe_topic();
+			subscribe_topic(CONFIG_AWS_SUBSCRIBE_TOPIC, 1u);
 		}
 	}
 
@@ -464,21 +523,77 @@ int main(void)
 	wait_for_network();
 
 	for (;;) {
-		resolve_broker_addr(&aws_broker);
+		/* Don't enter the MQTT retry loop with a 0.0.0.0 broker address:
+		 * on WiFi the DNS attempt can race ahead of the DHCP lease, so
+		 * keep re-resolving until it succeeds.
+		 */
+		if (resolve_broker_addr(&aws_broker) != 0) {
+			k_sleep(K_SECONDS(2));
+			continue;
+		}
 
 		aws_client_loop();
-
-#if defined(CONFIG_MBEDTLS_MEMORY_DEBUG)
-		size_t cur_used, cur_blocks, max_used, max_blocks;
-
-		mbedtls_memory_buffer_alloc_cur_get(&cur_used, &cur_blocks);
-		mbedtls_memory_buffer_alloc_max_get(&max_used, &max_blocks);
-		LOG_INF("mbedTLS heap usage: MAX %u/%u (%u) CUR %u (%u)", max_used,
-			CONFIG_MBEDTLS_HEAP_SIZE, max_blocks, cur_used, cur_blocks);
-#endif
 
 		k_sleep(K_SECONDS(1));
 	}
 
 	return 0;
 }
+
+#if defined(CONFIG_SHELL)
+/* Test aids: "aws_pub <topic> <payload>" and "aws_sub <topic>". The shell
+ * thread only stashes the request; the main loop performs the actual
+ * mqtt_publish()/mqtt_subscribe(). Doing either directly from the shell
+ * thread runs the whole TLS + WiFi TX path on the 2KB shell stack and
+ * overflows it into the adjacent logging thread's stack.
+ */
+static int cmd_aws_pub(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+
+	if (do_shell_pub) {
+		shell_error(sh, "Previous publish still pending");
+		return -EBUSY;
+	}
+
+	if (strlen(argv[1]) >= sizeof(shell_pub_topic) ||
+	    strlen(argv[2]) >= sizeof(shell_pub_payload)) {
+		shell_error(sh, "topic/payload too long");
+		return -EINVAL;
+	}
+
+	strcpy(shell_pub_topic, argv[1]);
+	strcpy(shell_pub_payload, argv[2]);
+	do_shell_pub = true; /* written last, acts as the doorbell */
+
+	shell_print(sh, "Queued %u B for \"%s\"", strlen(argv[2]), argv[1]);
+	return 0;
+}
+
+SHELL_CMD_ARG_REGISTER(aws_pub, NULL, "Publish an MQTT message: aws_pub <topic> <payload>",
+		       cmd_aws_pub, 3, 0);
+
+static int cmd_aws_sub(const struct shell *sh, size_t argc, char **argv)
+{
+	ARG_UNUSED(argc);
+
+	if (do_shell_sub) {
+		shell_error(sh, "Previous subscribe still pending");
+		return -EBUSY;
+	}
+
+	if (strlen(argv[1]) >= sizeof(shell_sub_topic)) {
+		shell_error(sh, "topic too long");
+		return -EINVAL;
+	}
+
+	strcpy(shell_sub_topic, argv[1]);
+	do_shell_sub = true; /* written last, acts as the doorbell */
+
+	shell_print(sh, "Queued subscribe to \"%s\"", argv[1]);
+	return 0;
+}
+
+SHELL_CMD_ARG_REGISTER(aws_sub, NULL, "Subscribe to an MQTT topic: aws_sub <topic>", cmd_aws_sub, 2,
+		       0);
+#endif

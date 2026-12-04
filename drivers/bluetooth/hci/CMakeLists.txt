@@ -43,6 +43,7 @@ zephyr_library_sources_ifdef(CONFIG_BT_CYW208XX hci_infineon_cyw208xx.c)
 zephyr_library_sources_ifdef(CONFIG_BT_DA1453X hci_da1453x.c)
 zephyr_library_sources_ifdef(CONFIG_BT_DA1469X hci_da1469x.c)
 zephyr_library_sources_ifdef(CONFIG_BT_ESP32 hci_esp32.c)
+zephyr_library_sources_ifdef(CONFIG_BT_GD32 hci_gd32.c)
 zephyr_library_sources_ifdef(CONFIG_BT_H4 h4.c)
 zephyr_library_sources_ifdef(CONFIG_BT_H4_NXP_CTLR hci_nxp_setup.c)
 zephyr_library_sources_ifdef(CONFIG_BT_H5 h5.c)
@@ -60,6 +61,26 @@ zephyr_library_sources_ifdef(CONFIG_BT_STM32WBA hci_stm32wba.c)
 zephyr_library_sources_ifdef(CONFIG_BT_STM32_IPM ipm_stm32wb.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_NRF5340_CPUAPP nrf53_support.c)
 # zephyr-keep-sorted-stop
+
+if(CONFIG_BT_GD32)
+  # Vendor virtual HCI transport; libble_*.a itself is linked by the
+  # hal_gigadevice module (gd32vw55x/CMakeLists.txt).
+  set(GD32_BT_MSDK_DIR ${ZEPHYR_HAL_GIGADEVICE_MODULE_DIR}/gd32vw55x/MSDK)
+
+  # virtual_hci.c's entire body is wrapped in #ifdef CFG_VIRTUAL_HCI_MODE.
+  zephyr_compile_definitions(CFG_VIRTUAL_HCI_MODE)
+
+  zephyr_include_directories(
+    ${GD32_BT_MSDK_DIR}/blesw/src/export
+    ${GD32_BT_MSDK_DIR}/ble/app
+    ${GD32_BT_MSDK_DIR}/rtos/rtos_wrapper
+  )
+
+  zephyr_library_sources(
+    ${GD32_BT_MSDK_DIR}/ble/app/virtual_hci.c
+    ${GD32_BT_MSDK_DIR}/util/src/cyclic_buffer.c
+  )
+endif()
 
 if(CONFIG_BT_USERCHAN)
   zephyr_library_sources(userchan.c)

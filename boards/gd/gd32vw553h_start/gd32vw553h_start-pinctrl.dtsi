@@ -1,0 +1,84 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <dt-bindings/pinctrl/gd32vw553h(i-m)xx-pinctrl.h>
+
+&pinctrl {
+	/* Vendor LOG_UART on the START board (MSDK/plf/src/uart/uart.h, uart_config.h). */
+	uart2_default: uart2_default {
+		group1 {
+			pinmux = <UART2_TX_PA6>, <UART2_RX_PA7>;
+		};
+	};
+
+	/* RX on PA8 (AF2) keeps PA1 free for ADC CH1; TX PC8 is not usable anyway. */
+	usart0_default: usart0_default {
+		group1 {
+			pinmux = <USART0_TX_PC8>, <USART0_RX_PA8>;
+		};
+	};
+
+	adc0_default: adc0_default {
+		group1 {
+			pinmux = <ANALOG_PA1>;
+		};
+	};
+
+	/* Vendor default RX PA8 is unusable on this board. */
+	uart1_default: uart1_default {
+		group1 {
+			pinmux = <UART1_TX_PA4>, <UART1_RX_PA5>;
+		};
+	};
+
+	/* Same pins as the vendor Examples/I2C; verified board-to-board. */
+	i2c0_default: i2c0_default {
+		group1 {
+			pinmux = <I2C0_SCL_PA2>, <I2C0_SDA_PA3>;
+			drive-open-drain;
+			bias-pull-up;
+		};
+	};
+
+	spi0_default: spi0_default {
+		group1 {
+			pinmux = <SPI_SCK_PA11>, <SPI_MOSI_PA9>, <SPI_NSS_PA12>;
+		};
+
+		group2 {
+			pinmux = <SPI_MISO_PA10>;
+			bias-pull-up;
+		};
+	};
+
+	pwm0_default: pwm0_default {
+		group1 {
+			pinmux = <TIMER0_CH3_PB12>;
+		};
+	};
+
+	pwm1_default: pwm1_default {
+		group1 {
+			pinmux = <TIMER1_CH0_PA0>;
+		};
+	};
+
+	pwm2_default: pwm2_default {
+		group1 {
+			pinmux = <TIMER2_CH3_PB2>;
+		};
+	};
+
+	pwm3_default: pwm3_default {
+		group1 {
+			pinmux = <TIMER15_CH0_PB13>;
+		};
+	};
+
+	pwm4_default: pwm4_default {
+		group1 {
+			pinmux = <TIMER16_CH0_PB0>;
+		};
+	};
+};

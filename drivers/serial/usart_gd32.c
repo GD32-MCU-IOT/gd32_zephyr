@@ -52,6 +52,27 @@ struct gd32_usart_data {
 static void usart_gd32_isr(const struct device *dev)
 {
 	struct gd32_usart_data *const data = dev->data;
+	const struct gd32_usart_config *const cfg = dev->config;
+
+	/* Clear latched error flags (overrun/noise/parity/framing). The shell
+	 * backend's callback only services rx/tx-ready and never calls
+	 * err_check(), so a latched overrun flag (RBNEIE also gates the ORERR
+	 * interrupt on this USART) would re-assert the interrupt forever -- an
+	 * interrupt storm that starves every thread (observed as a dead console
+	 * plus a stalled WPA handshake during connect).
+	 */
+	if (usart_flag_get(cfg->reg, USART_FLAG_ORERR)) {
+		usart_flag_clear(cfg->reg, USART_FLAG_ORERR);
+	}
+	if (usart_flag_get(cfg->reg, USART_FLAG_NERR)) {
+		usart_flag_clear(cfg->reg, USART_FLAG_NERR);
+	}
+	if (usart_flag_get(cfg->reg, USART_FLAG_PERR)) {
+		usart_flag_clear(cfg->reg, USART_FLAG_PERR);
+	}
+	if (usart_flag_get(cfg->reg, USART_FLAG_FERR)) {
+		usart_flag_clear(cfg->reg, USART_FLAG_FERR);
+	}
 
 	if (data->user_cb) {
 		data->user_cb(dev, data->user_data);

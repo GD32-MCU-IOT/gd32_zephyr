@@ -1,0 +1,9 @@
+# GD32VW55X TRNG configuration
+
+config ENTROPY_GD32VW55X_TRNG
+	bool "GigaDevice GD32VW55X TRNG driver"
+	default y
+	depends on DT_HAS_GD_GD32VW55X_TRNG_ENABLED
+	select ENTROPY_HAS_DRIVER
+	help
+	  Enable the driver for the GD32VW55X true random number generator.

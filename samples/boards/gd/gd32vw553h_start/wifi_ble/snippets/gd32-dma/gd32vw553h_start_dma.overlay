@@ -1,0 +1,9 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Optional DMA add-on for gd32vw553h_start (8 channels, IRQ 30..37).
+ */
+
+&dma {
+	status = "okay";
+};

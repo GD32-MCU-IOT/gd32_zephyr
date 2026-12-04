@@ -1,0 +1,37 @@
+# GD32VW55x WiFi driver configuration options
+
+# SPDX-License-Identifier: Apache-2.0
+
+menuconfig WIFI_GD32
+	bool "GD32VW55x WiFi support"
+	default y
+	depends on DT_HAS_GD_GD32_WIFI_ENABLED
+	depends on SOC_SERIES_GD32VW55X
+	depends on !SMP
+	select WIFI_USE_NATIVE_NETWORKING
+	select NET_L2_ETHERNET
+	select NET_L2_WIFI_MGMT
+	select NET_SOCKETS
+	select POSIX_SYSTEM_INTERFACES
+	select GD32VW55X_WIRELESS_COMMON
+	select GD32VW55X_WIRELESS_COMMON_NEEDS_SOCKETS
+	help
+	  Enable the GD32VW55x native WiFi driver. This links the prebuilt
+	  MAC/PHY libraries shipped in the vendor MSDK (MSDK/lib/libwifi.a and
+	  friends) plus the (source available) MSDK/wifi_manager control
+	  plane, and bridges them to Zephyr's net_if / wifi_mgmt. Only
+	  supported in single-core mode, same restriction as other "full
+	  vendor stack" WiFi drivers (e.g. WIFI_ESP32).
+
+if WIFI_GD32
+
+config WIFI_GD32_NAN_USD
+	bool "Wi-Fi Aware NAN USD (Unsynchronized Service Discovery)"
+	help
+	  Build the MSDK NAN USD control plane (wifi_manager/wifi_nan_usd.c,
+	  vendor macro CFG_NAN_USD) and, with CONFIG_SHELL, the "nan" shell
+	  commands. Requires NAN-enabled MSDK/lib/libwifi.a and libwpas.a
+	  (remain-on-channel handlers and wpas_nan_usd_*); with the stock
+	  libraries the link fails on those symbols.
+
+endif # WIFI_GD32

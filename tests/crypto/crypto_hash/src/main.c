@@ -27,6 +27,8 @@
 #define CRYPTO_DEV_COMPAT sifli_sf32lb_crypto
 #elif DT_HAS_COMPAT_STATUS_OKAY(bflb_sec_eng_sha)
 #define CRYPTO_DEV_COMPAT bflb_sec_eng_sha
+#elif DT_HAS_COMPAT_STATUS_OKAY(gd_gd32vw55x_hau)
+#define CRYPTO_DEV_COMPAT gd_gd32vw55x_hau
 #else
 #error "You need to enable one crypto device"
 #endif
@@ -315,6 +317,50 @@ ZTEST(crypto_hash, test_sha512)
 {
 	run_vector_set(CRYPTO_HASH_ALGO_SHA512, 64, inputs, in_lens,
 		       (const uint8_t *const *)sha512_results_ptrs, 7);
+}
+
+ZTEST(crypto_hash, test_sha256_multipart)
+{
+	/* Odd-sized slices exercise partial words carried across updates. */
+	static const size_t slices[] = {1, 3, 62, 5};
+	const struct device *dev = get_crypto_dev();
+	struct hash_ctx ctx = {.flags = CAP_SYNC_OPS | CAP_SEPARATE_IO_BUFS};
+	uint8_t out[32] = {0};
+	size_t off = 0;
+	int rc;
+
+	zassert_true(dev && device_is_ready(dev), "Crypto device is not ready");
+
+	rc = hash_begin_session(dev, &ctx, CRYPTO_HASH_ALGO_SHA256);
+	if (rc == -ENOTSUP) {
+		ztest_test_skip();
+		return;
+	}
+	zassert_equal(rc, 0, "begin_session failed");
+
+	for (size_t i = 0; i < ARRAY_SIZE(slices); i++) {
+		struct hash_pkt pkt = {.in_buf = &test7[off], .in_len = slices[i]};
+
+		rc = hash_update(&ctx, &pkt);
+		if (rc == -ENOTSUP) {
+			hash_free_session(dev, &ctx);
+			ztest_test_skip();
+			return;
+		}
+		zassert_equal(rc, 0, "hash_update failed @slice %d", (int)i);
+		off += slices[i];
+	}
+
+	struct hash_pkt pkt = {
+		.in_buf = &test7[off],
+		.in_len = sizeof(test7) - off,
+		.out_buf = out,
+	};
+
+	rc = hash_compute(&ctx, &pkt);
+	hash_free_session(dev, &ctx);
+	zassert_equal(rc, 0, "hash_compute failed");
+	zassert_mem_equal(out, sha256_results[6], sizeof(out), "multipart digest mismatch");
 }
 
 ZTEST_SUITE(crypto_hash, NULL, NULL, NULL, NULL, NULL);

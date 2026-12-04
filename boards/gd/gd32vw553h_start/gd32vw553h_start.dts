@@ -1,0 +1,169 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/dts-v1/;
+
+#include <gd/gd32vw55x.dtsi>
+#include "gd32vw553h_start-pinctrl.dtsi"
+
+/ {
+	model = "GigaDevice GD32VW553H-START";
+	compatible = "gd,gd32vw553h-start";
+
+	chosen {
+		zephyr,sram = &sram0;
+		zephyr,flash = &flash0;
+		zephyr,code-partition = &slot0_partition;
+		zephyr,console = &uart2;
+		zephyr,shell-uart = &uart2;
+		zephyr,bt-hci = &bt_hci;
+		zephyr,entropy = &trng;
+	};
+};
+
+&gpioa {
+	status = "okay";
+};
+
+&gpiob {
+	status = "okay";
+};
+
+&gpioc {
+	status = "okay";
+};
+
+&uart2 {
+	status = "okay";
+	current-speed = <115200>;
+	pinctrl-0 = <&uart2_default>;
+	pinctrl-names = "default";
+};
+
+/* Wiring only; enable per application (e.g. wifi shell snippet gd32-uart). */
+&usart0 {
+	current-speed = <115200>;
+	pinctrl-0 = <&usart0_default>;
+	pinctrl-names = "default";
+};
+
+&uart1 {
+	current-speed = <115200>;
+	pinctrl-0 = <&uart1_default>;
+	pinctrl-names = "default";
+};
+
+/* Wiring only; enable per application (e.g. wifi shell snippet gd32-i2c). */
+&i2c0 {
+	pinctrl-0 = <&i2c0_default>;
+	pinctrl-names = "default";
+};
+
+/* Wiring only; enable per application (e.g. wifi shell snippet gd32-spi). */
+&spi0 {
+	pinctrl-0 = <&spi0_default>;
+	pinctrl-names = "default";
+};
+
+/* Wiring only; enable per application (e.g. wifi shell snippet gd32-adc). */
+&adc0 {
+	label = "ADC0";
+	pinctrl-0 = <&adc0_default>;
+	pinctrl-names = "default";
+};
+
+/* PWM wiring only; enable timerN and its pwm child per application. */
+/* TIMER0 CH3 on PB12 (PA8 is held low on this board, PA9 is SPI MOSI) */
+&timer0 {
+	pwm0: pwm {
+		label = "PWM0";
+		pinctrl-0 = <&pwm0_default>;
+		pinctrl-names = "default";
+	};
+};
+
+/* TIMER1 CH0 on PA0 */
+&timer1 {
+	pwm1: pwm {
+		label = "PWM1";
+		pinctrl-0 = <&pwm1_default>;
+		pinctrl-names = "default";
+	};
+};
+
+/* TIMER2 CH3 on PB2 */
+&timer2 {
+	pwm2: pwm {
+		label = "PWM2";
+		pinctrl-0 = <&pwm2_default>;
+		pinctrl-names = "default";
+	};
+};
+
+/* TIMER15 CH0 on PB13 */
+&timer15 {
+	pwm3: pwm {
+		label = "PWM3";
+		pinctrl-0 = <&pwm3_default>;
+		pinctrl-names = "default";
+	};
+};
+
+/* TIMER16 CH0 on PB0 */
+&timer16 {
+	pwm4: pwm {
+		label = "PWM4";
+		pinctrl-0 = <&pwm4_default>;
+		pinctrl-names = "default";
+	};
+};
+
+&wifi {
+	status = "okay";
+};
+
+&bt_hci {
+	status = "okay";
+};
+
+&trng {
+	status = "okay";
+};
+
+&hau {
+	status = "okay";
+};
+
+&pkcau {
+	status = "okay";
+};
+
+&flash0 {
+	/* No MBL: image-0 starts at flash base; the rest mirrors vendor config_gdm32.h */
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		slot0_partition: partition@0 {
+			label = "image-0";
+			reg = <0x0 0x1ea000>;
+		};
+
+		slot1_partition: partition@1ea000 {
+			label = "image-1";
+			reg = <0x1ea000 0x1e0000>;
+		};
+
+		storage_partition: partition@3ca000 {
+			label = "storage";
+			reg = <0x3ca000 0x31000>;
+		};
+
+		nvds_partition: partition@3fb000 {
+			label = "nvds";
+			reg = <0x3fb000 0x5000>;
+		};
+	};
+};

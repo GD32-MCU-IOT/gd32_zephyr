@@ -103,7 +103,7 @@ static int clock_control_gd32_get_rate(const struct device *dev,
 	cfg = sys_read32(config->base + RCU_CFG0_OFFSET);
 
 	switch (GD32_CLOCK_ID_OFFSET(id)) {
-#if defined(CONFIG_SOC_SERIES_GD32F4XX)
+#if defined(CONFIG_SOC_SERIES_GD32F4XX) || defined(CONFIG_SOC_SERIES_GD32VW55X)
 	case RCU_AHB1EN_OFFSET:
 	case RCU_AHB2EN_OFFSET:
 	case RCU_AHB3EN_OFFSET:
@@ -114,9 +114,8 @@ static int clock_control_gd32_get_rate(const struct device *dev,
 		*rate = CPU_FREQ >> ahb_exp[psc];
 		break;
 	case RCU_APB1EN_OFFSET:
-#if !defined(CONFIG_SOC_SERIES_GD32VF103) && \
-	!defined(CONFIG_SOC_SERIES_GD32A50X) && \
-	!defined(CONFIG_SOC_SERIES_GD32L23X)
+#if !defined(CONFIG_SOC_SERIES_GD32VF103) && !defined(CONFIG_SOC_SERIES_GD32A50X) &&               \
+	!defined(CONFIG_SOC_SERIES_GD32L23X) && !defined(CONFIG_SOC_SERIES_GD32VW55X)
 	case RCU_ADDAPB1EN_OFFSET:
 #endif
 		psc = (cfg & RCU_CFG0_APB1PSC_MSK) >> RCU_CFG0_APB1PSC_POS;
@@ -162,6 +161,28 @@ static int clock_control_gd32_get_rate(const struct device *dev,
 		} else {
 			if (psc <= 4U) {
 				*rate = CPU_FREQ;
+			} else {
+				*rate *= 4U;
+			}
+		}
+#elif defined(CONFIG_SOC_SERIES_GD32VW55X)
+		uint32_t cfg1 = sys_read32(config->base + RCU_CFG1_OFFSET);
+		uint8_t ahb_psc = (cfg & RCU_CFG0_AHBPSC_MSK) >> RCU_CFG0_AHBPSC_POS;
+
+		/*
+		 * APBxPSC: 0b0xx=/1, 0b100=/2, 0b101=/4, ...
+		 * TIMERSEL=0: CK_TIMER = CK_AHB if APB div <= 2, else 2 x CK_APB.
+		 * TIMERSEL=1: CK_TIMER = CK_AHB if APB div <= 4, else 4 x CK_APB.
+		 */
+		if ((cfg1 & RCU_CFG1_TIMERSEL_MSK) == 0U) {
+			if (psc <= 4U) {
+				*rate = CPU_FREQ >> ahb_exp[ahb_psc];
+			} else {
+				*rate *= 2U;
+			}
+		} else {
+			if (psc <= 5U) {
+				*rate = CPU_FREQ >> ahb_exp[ahb_psc];
 			} else {
 				*rate *= 4U;
 			}

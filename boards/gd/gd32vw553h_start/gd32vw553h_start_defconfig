@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# NOTE on libc choice: the Nuclei prebuilt newlib is single-threaded (no
+# __retarget_lock_* hooks), which conflicts with Zephyr's CONFIG_NEWLIB_LIBC +
+# MULTITHREADING assertion ("Retargetable locking must be enabled"). We use
+# the minimal libc instead and link the toolchain libm explicitly for the
+# frexp/ceil/floor/ldexp used by wifi_shell.c (see soc/gd/gd32/gd32vw55x/CMakeLists.txt),
+# plus a small __errno() shim (gd32_wifi_net_zephyr.c) since newlib libm's
+# s_ldexp references it.
+
+CONFIG_SERIAL=y
+CONFIG_CONSOLE=y
+CONFIG_UART_CONSOLE=y
+CONFIG_LOG_PRINTK=n
+CONFIG_GPIO=y
+# No fixed kernel heap pool: both the vendor WiFi stack (sys_malloc) and
+# Zephyr-side k_malloc() allocate from a heap spanning all sram0 left after
+# the linked image (soc gd32_heap.c -- the vendor SDK's own "heap eats the
+# rest" policy), plus the top 32 KiB region (sys_add_heap_region at
+# 0x20048000). IGNORE_MIN keeps subsystems' HEAP_MEM_POOL_ADD_SIZE_* requests
+# from silently re-creating a static pool (which would then duplicate-define
+# k_malloc).
+CONFIG_HEAP_MEM_POOL_SIZE=0
+CONFIG_HEAP_MEM_POOL_IGNORE_MIN=y
+# The vendor Zephyr wrapper maps OS_TASK_PRIORITY() onto Zephyr numeric
+# priorities 0..31 (smaller = higher). Keep the full range available.
+CONFIG_NUM_PREEMPT_PRIORITIES=32
+# Image is linked at slot0_partition (0x08000000, no MBL).
+CONFIG_USE_DT_CODE_PARTITION=y
+
+# --- Persistent storage (product requirement: Matter needs settings) ---
+# NVS + settings on the storage_partition (0x3ca000, 196 KiB) via the
+# gd,gd32vw55x-nv-flash driver (vendor mask-ROM API, XIP-safe).
+# CONFIG_NVS depends on FLASH + FLASH_PAGE_LAYOUT (does not select them).
+# settings_subsys_init()/settings_load() are called from board.c.
+CONFIG_FLASH=y
+CONFIG_FLASH_MAP=y
+CONFIG_FLASH_PAGE_LAYOUT=y
+CONFIG_NVS=y
+CONFIG_SETTINGS=y
+CONFIG_SETTINGS_NVS=y
+# Silence the fs_nvs mount info lines at boot; errors are still printed.
+CONFIG_NVS_LOG_LEVEL_ERR=y
+
+# Networking (IPv6/mDNS) and SETTINGS_SHELL are application features: see the
+# GD32 board confs of samples/boards/gd/gd32vw553h_start/wifi_ble and samples/net/cloud/aws_iot_mqtt.

@@ -194,6 +194,20 @@ config BT_ESP32
 	help
 	  Espressif HCI bluetooth interface
 
+config BT_GD32
+	bool
+	default y
+	depends on DT_HAS_GD_GD32_BT_HCI_ENABLED
+	depends on WIFI_GD32
+	select HAS_BT_CTLR
+	select GD32VW55X_WIRELESS_COMMON
+	help
+	  GigaDevice GD32VW55x on-chip BLE controller, driven through the
+	  prebuilt MSDK/lib/libble_*.a library via the vendor in-memory
+	  "virtual HCI" transport (MSDK/ble/app/virtual_hci.c). Requires
+	  WIFI_GD32, which does the shared RF/flash/NVDS platform bring-up
+	  and provides the WiFi/BLE coexistence logic.
+
 config BT_PSOC6_BLESS
 	bool
 	default y
@@ -280,6 +294,7 @@ config BT_AIROC
 	  solution to enable small-form-factor IoT designs.
 source "drivers/bluetooth/hci/Kconfig.bflb"
 source "drivers/bluetooth/hci/Kconfig.esp32"
+source "drivers/bluetooth/hci/Kconfig.gd32"
 source "drivers/bluetooth/hci/Kconfig.infineon"
 source "drivers/bluetooth/hci/Kconfig.nxp"
 source "drivers/bluetooth/hci/Kconfig.stm32"

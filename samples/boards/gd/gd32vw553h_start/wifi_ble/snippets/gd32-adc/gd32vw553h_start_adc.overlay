@@ -1,0 +1,10 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Optional ADC add-on for gd32vw553h_start: adc@40012000, PA1 = CH1 (analog),
+ * CH9 = temperature sensor, CH10 = Vrefint.
+ */
+
+&adc0 {
+	status = "okay";
+};

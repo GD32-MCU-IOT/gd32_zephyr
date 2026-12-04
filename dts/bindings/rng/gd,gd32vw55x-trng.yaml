@@ -1,0 +1,20 @@
+# Copyright (c) 2026 GigaDevice Semiconductor Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+description: GigaDevice GD32VW55X TRNG (True Random Number Generator)
+
+compatible: "gd,gd32vw55x-trng"
+
+include: base.yaml
+
+properties:
+  reg:
+    required: true
+
+  clocks:
+    required: true
+
+  resets:
+    type: phandle-array
+    description: Reset line for the TRNG peripheral (vendor SDK resets the block before use).

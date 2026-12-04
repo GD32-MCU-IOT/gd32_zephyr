@@ -35,8 +35,8 @@ struct pwm_gd32_config {
 	uint8_t channels;
 	/** Flag to indicate if timer has 32-bit counter */
 	bool is_32bit;
-	/** Flag to indicate if timer is advanced */
-	bool is_advanced;
+	/** Flag to indicate if timer needs CCHP.POEN for channel outputs */
+	bool has_poen;
 	/** Prescaler. */
 	uint16_t prescaler;
 	/** Clock id. */
@@ -67,8 +67,8 @@ static int pwm_gd32_set_cycles(const struct device *dev, uint32_t channel,
 		return -EINVAL;
 	}
 
-	/* 16-bit timers can count up to UINT16_MAX */
-	if (!config->is_32bit && (period_cycles > UINT16_MAX)) {
+	/* 16-bit timers: CAR = period - 1 must fit in 16 bits */
+	if (!config->is_32bit && (period_cycles > (UINT16_MAX + 1U))) {
 		return -ENOTSUP;
 	}
 
@@ -104,14 +104,14 @@ static int pwm_gd32_set_cycles(const struct device *dev, uint32_t channel,
 		break;
 	}
 
-	/* update period */
-	TIMER_CAR(config->reg) = period_cycles;
+	/* update period (counter runs 0..CAR, i.e. CAR + 1 cycles) */
+	TIMER_CAR(config->reg) = period_cycles - 1U;
 
 	/* channel not enabled: configure it */
 	if ((TIMER_CHCTL2(config->reg) & TIMER_CHCTL2_CHXEN(channel)) == 0U) {
 		volatile uint32_t *chctl;
 
-		/* select PWM1 mode, enable OC shadowing */
+		/* PWM0 mode (active while CNT < CHxCV), OC shadowing */
 		if (channel < 2U) {
 			chctl = &TIMER_CHCTL0(config->reg);
 		} else {
@@ -119,8 +119,7 @@ static int pwm_gd32_set_cycles(const struct device *dev, uint32_t channel,
 		}
 
 		*chctl &= ~TIMER_CHCTLX_MSK(channel);
-		*chctl |= (TIMER_OC_MODE_PWM1 | TIMER_OC_SHADOW_ENABLE) <<
-			  (8U * (channel % 2U));
+		*chctl |= (TIMER_OC_MODE_PWM0 | TIMER_OC_SHADOW_ENABLE) << (8U * (channel % 2U));
 
 		/* enable channel output */
 		TIMER_CHCTL2(config->reg) |= TIMER_CHCTL2_CHXEN(channel);
@@ -175,8 +174,8 @@ static int pwm_gd32_init(const struct device *dev)
 				  TIMER_COUNTER_UP | TIMER_CTL0_ARSE;
 	TIMER_PSC(config->reg) = config->prescaler;
 
-	/* enable primary output for advanced timers */
-	if (config->is_advanced) {
+	/* enable primary output for timers with a break/complementary stage */
+	if (config->has_poen) {
 		TIMER_CCHP(config->reg) |= TIMER_CCHP_POEN;
 	}
 
@@ -186,25 +185,24 @@ static int pwm_gd32_init(const struct device *dev)
 	return 0;
 }
 
-#define PWM_GD32_DEFINE(i)						       \
-	static struct pwm_gd32_data pwm_gd32_data_##i;			       \
-									       \
-	PINCTRL_DT_INST_DEFINE(i);					       \
-									       \
-	static const struct pwm_gd32_config pwm_gd32_config_##i = {	       \
-		.reg = DT_REG_ADDR(DT_INST_PARENT(i)),			       \
-		.clkid = DT_CLOCKS_CELL(DT_INST_PARENT(i), id),		       \
-		.reset = RESET_DT_SPEC_GET(DT_INST_PARENT(i)),		       \
-		.prescaler = DT_PROP(DT_INST_PARENT(i), prescaler),	       \
-		.channels = DT_PROP(DT_INST_PARENT(i), channels),	       \
-		.is_32bit = DT_PROP(DT_INST_PARENT(i), is_32bit),	       \
-		.is_advanced = DT_PROP(DT_INST_PARENT(i), is_advanced),	       \
-		.pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(i),		       \
-	};								       \
-									       \
-	DEVICE_DT_INST_DEFINE(i, &pwm_gd32_init, NULL, &pwm_gd32_data_##i,     \
-			      &pwm_gd32_config_##i, POST_KERNEL,	       \
-			      CONFIG_PWM_INIT_PRIORITY,			       \
-			      &pwm_gd32_driver_api);
+#define PWM_GD32_DEFINE(i)                                                                         \
+	static struct pwm_gd32_data pwm_gd32_data_##i;                                             \
+                                                                                                   \
+	PINCTRL_DT_INST_DEFINE(i);                                                                 \
+                                                                                                   \
+	static const struct pwm_gd32_config pwm_gd32_config_##i = {                                \
+		.reg = DT_REG_ADDR(DT_INST_PARENT(i)),                                             \
+		.clkid = DT_CLOCKS_CELL(DT_INST_PARENT(i), id),                                    \
+		.reset = RESET_DT_SPEC_GET(DT_INST_PARENT(i)),                                     \
+		.prescaler = DT_PROP(DT_INST_PARENT(i), prescaler),                                \
+		.channels = DT_PROP(DT_INST_PARENT(i), channels),                                  \
+		.is_32bit = DT_PROP(DT_INST_PARENT(i), is_32bit),                                  \
+		.has_poen = DT_PROP(DT_INST_PARENT(i), is_advanced) ||                             \
+			    DT_PROP(DT_INST_PARENT(i), has_break),                                 \
+		.pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(i),                                         \
+	};                                                                                         \
+                                                                                                   \
+	DEVICE_DT_INST_DEFINE(i, &pwm_gd32_init, NULL, &pwm_gd32_data_##i, &pwm_gd32_config_##i,   \
+			      POST_KERNEL, CONFIG_PWM_INIT_PRIORITY, &pwm_gd32_driver_api);
 
 DT_INST_FOREACH_STATUS_OKAY(PWM_GD32_DEFINE)

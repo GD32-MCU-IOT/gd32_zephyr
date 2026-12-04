@@ -1,0 +1,13 @@
+sample:
+  name: GD32VW55X PKCAU ECDSA P-256 sample
+tests:
+  sample.boards.gd32vw553h_start.ecdsa:
+    platform_allow:
+      - gd32vw553h_start
+    tags:
+      - crypto
+    harness: console
+    harness_config:
+      type: one_line
+      regex:
+        - "All \\d+ checks passed"

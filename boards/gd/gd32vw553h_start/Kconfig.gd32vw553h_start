@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
+
+config BOARD_GD32VW553H_START
+	select SOC_GD32VW553
