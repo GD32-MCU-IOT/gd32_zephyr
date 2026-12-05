@@ -78,6 +78,13 @@ BUILD_ASSERT(DT_PROP(ADC0_NODE, rcu_clock_source) == DT_PROP(ADC1_NODE, rcu_cloc
 	     "ADC0 and ADC1 share ADC0 SYNCCTL; use the same rcu-clock-source");
 #endif
 
+/* F30X ADCs share the RCU ADC prescaler. */
+#if defined(CONFIG_SOC_SERIES_GD32F30X) && \
+	ADC0_ENABLE && ADC1_ENABLE
+BUILD_ASSERT(DT_PROP(ADC0_NODE, rcu_clock_source) == DT_PROP(ADC1_NODE, rcu_clock_source),
+	     "ADC0 and ADC1 share the RCU ADC prescaler; use the same rcu-clock-source");
+#endif
+
 #ifndef	ADC0
 /**
  * @brief The name of gd32 ADC HAL are different between single and multi ADC SoCs.
@@ -201,7 +208,7 @@ struct adc_gd32_dma_data {
 struct adc_gd32_config {
 	uint32_t reg;
 #if defined(CONFIG_SOC_SERIES_GD32F3X0) || defined(CONFIG_SOC_SERIES_GD32F50X) || \
-	defined(CONFIG_SOC_SERIES_GD32H73X_75X)
+	defined(CONFIG_SOC_SERIES_GD32H73X_75X) || defined(CONFIG_SOC_SERIES_GD32F30X)
 	uint32_t rcu_clock_source;
 #endif
 	uint16_t clkid;
@@ -707,7 +714,8 @@ static int adc_gd32_init(const struct device *dev)
 
 	(void)reset_line_toggle_dt(&cfg->reset);
 
-#if defined(CONFIG_SOC_SERIES_GD32F3X0) || defined(CONFIG_SOC_SERIES_GD32F50X)
+#if defined(CONFIG_SOC_SERIES_GD32F3X0) || defined(CONFIG_SOC_SERIES_GD32F50X) || \
+	defined(CONFIG_SOC_SERIES_GD32F30X)
 	rcu_adc_clock_config(cfg->rcu_clock_source);
 #endif
 
@@ -740,7 +748,8 @@ static int adc_gd32_init(const struct device *dev)
 
 #if defined(CONFIG_SOC_SERIES_GD32VF103) || \
 	defined(CONFIG_SOC_SERIES_GD32F3X0) || \
-	defined(CONFIG_SOC_SERIES_GD32L23X)
+	defined(CONFIG_SOC_SERIES_GD32L23X) || \
+	defined(CONFIG_SOC_SERIES_GD32F30X)
 	/* Set SWRCST as the regular channel external trigger. */
 	ADC_CTL1(cfg->reg) &= ~ADC_CTL1_ETSRC;
 	ADC_CTL1(cfg->reg) |= CTL1_ETSRC(7);
@@ -829,7 +838,7 @@ static void adc_gd32_global_irq_cfg(void)
 }
 
 #if defined(CONFIG_SOC_SERIES_GD32F3X0) || defined(CONFIG_SOC_SERIES_GD32F50X) || \
-	defined(CONFIG_SOC_SERIES_GD32H73X_75X)
+	defined(CONFIG_SOC_SERIES_GD32H73X_75X) || defined(CONFIG_SOC_SERIES_GD32F30X)
 #define ADC_CLOCK_SOURCE(n)									\
 	.rcu_clock_source = DT_INST_PROP(n, rcu_clock_source)
 #else
