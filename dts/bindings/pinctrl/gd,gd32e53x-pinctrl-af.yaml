@@ -1,0 +1,23 @@
+# Copyright (c) 2026 GigaDevice Semiconductor Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: GD32E53x alternate-function pin controller
+
+compatible: "gd,gd32e53x-pinctrl-af"
+
+include: gd,gd32-pinctrl-common.yaml
+
+child-binding:
+  description: Pin configuration for a device state
+  child-binding:
+    description: Pins sharing the same configuration
+    properties:
+      slew-rate:
+        type: string
+        default: "max-speed-2mhz"
+        enum:
+          - "max-speed-2mhz"
+          - "max-speed-10mhz"
+          - "max-speed-50mhz"
+          - "max-speed-100mhz"
+        description: Maximum output speed
