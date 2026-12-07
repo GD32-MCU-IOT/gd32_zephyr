@@ -36,8 +36,8 @@
 #define CTL_MODE_OUT_OD 0x6U
 #endif /* CONFIG_GD32_HAS_AF_PINMUX */
 
-#if defined(CONFIG_SOC_SERIES_GD32F50X)
-/* GD32F50x keeps the EXTISS registers in AFIO, not in SYSCFG. */
+#if defined(CONFIG_SOC_SERIES_GD32F50X) || defined(CONFIG_SOC_SERIES_GD32E53X)
+/* GD32F50x and GD32E53x keep the EXTISS registers in AFIO, not in SYSCFG. */
 #define GPIO_GD32_EXTI_CLKID DT_CLOCKS_CELL(DT_NODELABEL(afio), id)
 #else
 #define GPIO_GD32_EXTI_CLKID						       \
@@ -131,7 +131,8 @@ static int gpio_gd32_configure_extiss(const struct device *port,
 #endif /* CONFIG_SOC_SERIES_GD32M53X */
 
 	switch (line / EXTISS_STEP) {
-#if defined(CONFIG_GD32_HAS_AF_PINMUX) && !defined(CONFIG_SOC_SERIES_GD32F50X)
+#if defined(CONFIG_GD32_HAS_AF_PINMUX) && !defined(CONFIG_SOC_SERIES_GD32F50X) && \
+	!defined(CONFIG_SOC_SERIES_GD32E53X)
 	case 0U:
 		extiss = &SYSCFG_EXTISS0;
 		break;
@@ -340,8 +341,14 @@ static int gpio_gd32_port_toggle_bits(const struct device *port,
 {
 	const struct gpio_gd32_config *config = port->config;
 
-#if defined(CONFIG_GD32_HAS_AF_PINMUX) && !defined(CONFIG_SOC_SERIES_GD32F50X)
+#if defined(CONFIG_GD32_HAS_AF_PINMUX) && !defined(CONFIG_SOC_SERIES_GD32F50X) && \
+	!defined(CONFIG_SOC_SERIES_GD32E53X)
 	GPIO_TG(config->reg) = pins;
+#elif defined(CONFIG_SOC_SERIES_GD32E53X)
+	uint32_t octl = GPIO_OCTL(config->reg);
+
+	/* No GPIO_TG on E53x; one BOP write leaves the other pins untouched. */
+	GPIO_BOP(config->reg) = ((octl & pins) << 16U) | (~octl & pins);
 #else
 	GPIO_OCTL(config->reg) ^= pins;
 #endif /* CONFIG_GD32_HAS_AF_PINMUX */

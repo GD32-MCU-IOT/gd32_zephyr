@@ -1,0 +1,15 @@
+identifier: gd32e535v_eval
+name: GD32E535V-EVAL
+type: mcu
+arch: arm
+toolchain:
+  - zephyr
+  - gnuarmemb
+  - xtools
+ram: 128
+flash: 512
+supported:
+  - gpio
+  - uart
+  - pinctrl
+vendor: gd
