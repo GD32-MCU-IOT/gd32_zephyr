@@ -1,0 +1,63 @@
+# Copyright (c) 2026 GigaDevice Semiconductor Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  GD32 QSPI NOR flash supporting the JEDEC CFI interface
+
+compatible: "gd,gd32-qspi-nor"
+
+include: ["flash-controller.yaml", "jedec,jesd216.yaml"]
+
+on-bus: qspi
+
+properties:
+  size:
+    required: true
+    description: Flash memory size in bits
+  reg:
+    required: true
+    description: Flash memory chip select index
+  qspi-max-frequency:
+    type: int
+    required: true
+    description: Maximum clock frequency of the device QSPI interface in Hz
+  spi-bus-width:
+    type: int
+    default: 1
+    description: |
+      Number of data lines connected to the flash memory. Quad modes
+      require 4.
+    enum:
+      - 1
+      - 4
+  readoc:
+    type: string
+    enum:
+      - "READ"          # Read data 1-1-1 (0x03)
+      - "FAST_READ"     # Fast read 1-1-1 (0x0B)
+      - "READ_1_1_4"    # Quad output read 1-1-4 (0x6B)
+      - "READ_1_4_4"    # Quad I/O read 1-4-4 (0xEB)
+    description: |
+      Read opcode. If absent, FAST_READ is used with spi-bus-width 1 and
+      READ_1_4_4 with spi-bus-width 4.
+  writeoc:
+    type: string
+    enum:
+      - "PP"            # Page program 1-1-1 (0x02)
+      - "PP_1_1_4"      # Quad page program 1-1-4 (0x32)
+    description: |
+      Page program opcode. If absent, PP is used with spi-bus-width 1 and
+      PP_1_1_4 with spi-bus-width 4.
+
+examples:
+  - |
+    gd25q16: qspi-nor-flash@0 {
+        compatible = "gd,gd32-qspi-nor";
+        reg = <0>;
+        size = <DT_SIZE_M(16)>; /* 16 Mbits */
+        qspi-max-frequency = <DT_FREQ_M(25)>;
+        spi-bus-width = <4>;
+        jedec-id = [c8 40 15];
+        quad-enable-requirements = "S2B1v1";
+        status = "okay";
+    };

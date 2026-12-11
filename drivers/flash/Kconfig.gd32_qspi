@@ -1,0 +1,45 @@
+# Copyright (c) 2026 GigaDevice Semiconductor Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+config FLASH_GD32_QSPI
+	bool "GD32 QSPI NOR flash driver"
+	default y
+	depends on DT_HAS_GD_GD32_QSPI_NOR_ENABLED
+	select FLASH_HAS_DRIVER_ENABLED
+	select FLASH_HAS_PAGE_LAYOUT
+	select FLASH_HAS_EXPLICIT_ERASE
+	select FLASH_JESD216
+	select PINCTRL
+	select CLOCK_CONTROL
+	select RESET
+	select USE_GD32_QSPI
+	help
+	  Enable GD32 QSPI NOR flash support (GD32W51x/GD32F5HC class QSPI
+	  controller).
+
+if FLASH_GD32_QSPI
+
+config FLASH_GD32_QSPI_MEMORY_MAPPED
+	bool "GD32 QSPI memory-mapped read support"
+	help
+	  Provide flash_gd32_qspi_memory_mapped_enable(). Once enabled,
+	  flash_read() is served from the controller memory window, and
+	  flash_write()/flash_erase() return the controller to indirect mode.
+
+config FLASH_GD32_QSPI_DMA
+	bool "GD32 QSPI DMA transfer support"
+	default y
+	depends on $(dt_nodelabel_has_prop,qspi,dmas)
+	select DMA
+	help
+	  Use the DMA channel described by the QSPI controller "dmas"
+	  property for indirect read and page program data phases.
+
+config FLASH_GD32_QSPI_DMA_THRESHOLD
+	int "Minimum transfer length for DMA"
+	default 16
+	depends on FLASH_GD32_QSPI_DMA
+	help
+	  Data phases shorter than this many bytes are handled by polling.
+
+endif # FLASH_GD32_QSPI

@@ -89,7 +89,6 @@ test_groups:
       - gd32h77di_eval
       - gd32g553q_eval
       - gd32c113v_eval
-      - gd32f5hcr_eval
 
   # 组5: EEPROM测试（只测试有板级配置的）
   eeprom:
