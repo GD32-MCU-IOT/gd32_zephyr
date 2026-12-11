@@ -20,6 +20,9 @@ family:
   - name: gd32e51x
     socs:
     - name: gd32e517
+  - name: gd32e53x
+    socs:
+    - name: gd32e535
   - name: gd32f3x0
     socs:
     - name: gd32f350
