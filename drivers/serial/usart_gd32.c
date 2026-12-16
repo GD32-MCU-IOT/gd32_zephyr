@@ -292,6 +292,10 @@ static int usart_gd32_async_tx(const struct device *dev,
 	struct dma_block_config *blk_cfg = &dma->dma_blk_cfg;
 	int ret;
 
+	if (dma->dev == NULL) {
+		return -ENODEV;
+	}
+
 	if (!buf || len == 0) {
 		return -EINVAL;
 	}
@@ -330,6 +334,7 @@ static int usart_gd32_async_tx(const struct device *dev,
 		dma_cfg->head_block = blk_cfg;
 		dma_cfg->block_count = 1U;
 		dma_cfg->dma_slot = dma->slot;
+		dma_cfg->channel_priority = GD32_DMA_CONFIG_PRIORITY(dma->config);
 		dma_cfg->channel_direction = MEMORY_TO_PERIPHERAL;
 		dma_cfg->source_data_size = 1;
 		dma_cfg->dest_data_size = 1;
@@ -369,6 +374,7 @@ static int usart_gd32_async_tx(const struct device *dev,
 	dma_cfg->head_block = blk_cfg;
 	dma_cfg->block_count = 1U;
 	dma_cfg->dma_slot = dma->slot;
+	dma_cfg->channel_priority = GD32_DMA_CONFIG_PRIORITY(dma->config);
 	dma_cfg->channel_direction = MEMORY_TO_PERIPHERAL;
 	dma_cfg->source_data_size = 1;
 	dma_cfg->dest_data_size = 1;
@@ -401,6 +407,10 @@ static int usart_gd32_async_tx_abort(const struct device *dev)
 	struct gd32_usart_dma *dma = &data->dma[USART_DMA_TX];
 	struct dma_status stat;
 	size_t sent_len;
+
+	if (dma->dev == NULL) {
+		return -ENODEV;
+	}
 
 	LOG_DBG("TX abort requested");
 
@@ -628,6 +638,10 @@ static int usart_gd32_async_rx_enable(
 		(const struct gd32_usart_config *)dev->config;
 	int ret;
 
+	if (data->dma[USART_DMA_RX].dev == NULL) {
+		return -ENODEV;
+	}
+
 	if (!buf || len == 0) {
 		return -EINVAL;
 	}
@@ -667,6 +681,7 @@ static int usart_gd32_async_rx_enable(
 	dma_cfg->head_block = blk_cfg;
 	dma_cfg->block_count = 1U;
 	dma_cfg->dma_slot = dma->slot;
+	dma_cfg->channel_priority = GD32_DMA_CONFIG_PRIORITY(dma->config);
 	dma_cfg->channel_direction = PERIPHERAL_TO_MEMORY;
 	dma_cfg->source_data_size = 1;
 	dma_cfg->dest_data_size = 1;
