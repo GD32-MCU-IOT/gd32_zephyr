@@ -22,6 +22,7 @@
  */
 
 /* GD32E53x RCU register offsets (see gd32e53x_rcu.h in the vendor HAL) */
+#define GD32_AHBEN_OFFSET  0x14U
 #define GD32_APB2EN_OFFSET 0x18U
 #define GD32_APB1EN_OFFSET 0x1CU
 
@@ -31,6 +32,11 @@
  * @name Clock enable/disable definitions for peripherals
  * @{
  */
+
+/* AHB peripherals */
+#define GD32_CLOCK_DMA0    GD32_CLOCK_CONFIG(AHBEN, 0U)
+#define GD32_CLOCK_DMA1    GD32_CLOCK_CONFIG(AHBEN, 1U)
+#define GD32_CLOCK_DMAMUX  GD32_CLOCK_CONFIG(AHBEN, 11U)
 
 /* APB1 peripherals */
 #define GD32_CLOCK_TIMER1  GD32_CLOCK_CONFIG(APB1EN, 0U)

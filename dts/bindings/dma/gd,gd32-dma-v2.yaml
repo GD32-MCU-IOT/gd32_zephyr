@@ -1,0 +1,26 @@
+# Copyright (c) 2026 GigaDevice Semiconductor Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  GD32 DMA controller with split channel control registers (CHxCTL0/CHxCTL1),
+  as found on GD32E53x.
+
+  The controller is normally used behind a "gd,gd32-dmamux" node, and
+  peripherals reference the DMAMUX instead of this node.
+
+  channel: Select channel for data transmitting
+
+  config: A 32bit mask specifying the DMA channel configuration, same layout
+    as "gd,gd32-dma" (see dt-bindings/dma/gd32_dma.h).
+
+compatible: "gd,gd32-dma-v2"
+
+include: ["gd,gd32-dma-base.yaml", "reset-device.yaml"]
+
+properties:
+  "#dma-cells":
+    const: 2
+
+dma-cells:
+  - channel
+  - config

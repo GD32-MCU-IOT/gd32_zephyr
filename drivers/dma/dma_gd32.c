@@ -14,23 +14,38 @@
 #include <gd32_dma.h>
 #include <zephyr/irq.h>
 
-#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1)
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2) && \
+	(DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1) || DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma))
+#error "Mixed GD32 DMA controller variants are not supported"
+#endif
+
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+#define DT_DRV_COMPAT gd_gd32_dma_v2
+#elif DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1)
 #define DT_DRV_COMPAT gd_gd32_dma_v1
 #elif DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma)
 #define DT_DRV_COMPAT gd_gd32_dma
 #endif
 
-#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1)
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+#define GD32_DMA_CHXCTL_DIR       DMA_CHXCTL1_DIR
+#define GD32_DMA_CHXCTL_M2M       DMA_CHXCTL1_M2M
+#define GD32_DMA_INTERRUPT_ERRORS DMA_CHXCTL0_ERRIE
+#define GD32_DMA_FLAG_ERRORS      DMA_FLAG_ERR
+#define GD32_DMA_IRQ_ENABLES      (DMA_CHXCTL0_FTFIE | DMA_CHXCTL0_ERRIE)
+#elif DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1)
 #define CHXCTL_PERIEN_OFFSET	  ((uint32_t)25U)
 #define GD32_DMA_CHXCTL_DIR	  BIT(6)
 #define GD32_DMA_CHXCTL_M2M	  BIT(7)
 #define GD32_DMA_INTERRUPT_ERRORS (DMA_CHXCTL_SDEIE | DMA_CHXCTL_TAEIE)
 #define GD32_DMA_FLAG_ERRORS	  (DMA_FLAG_SDE | DMA_FLAG_TAE)
+#define GD32_DMA_IRQ_ENABLES      (DMA_CHXCTL_FTFIE | GD32_DMA_INTERRUPT_ERRORS)
 #else
 #define GD32_DMA_CHXCTL_DIR	  BIT(4)
 #define GD32_DMA_CHXCTL_M2M	  BIT(14)
 #define GD32_DMA_INTERRUPT_ERRORS DMA_CHXCTL_ERRIE
 #define GD32_DMA_FLAG_ERRORS	  DMA_FLAG_ERR
+#define GD32_DMA_IRQ_ENABLES      (DMA_CHXCTL_FTFIE | GD32_DMA_INTERRUPT_ERRORS)
 #endif
 
 #ifdef CONFIG_SOC_SERIES_GD32F3X0
@@ -53,10 +68,16 @@
 #define GD32_DMA_V1_NO_SUBPERIPHERAL
 #endif
 
-#define GD32_DMA_INTF(dma)	  DMA_INTF(dma)
-#define GD32_DMA_INTC(dma)	  DMA_INTC(dma)
-#define GD32_DMA_CHCTL(dma, ch)	  DMA_CHCTL((dma), (ch))
-#define GD32_DMA_CHCNT(dma, ch)	  DMA_CHCNT((dma), (ch))
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+#define GD32_DMA_CHCTL(dma, ch)   DMA_CHCTL0((dma), (ch))
+#define GD32_DMA_CHCFG(dma, ch)   DMA_CHCTL1((dma), (ch))
+#else
+#define GD32_DMA_CHCTL(dma, ch)   DMA_CHCTL((dma), (ch))
+#define GD32_DMA_CHCFG(dma, ch)   DMA_CHCTL((dma), (ch))
+#endif
+#define GD32_DMA_INTF(dma)        DMA_INTF(dma)
+#define GD32_DMA_INTC(dma)        DMA_INTC(dma)
+#define GD32_DMA_CHCNT(dma, ch)   DMA_CHCNT((dma), (ch))
 #define GD32_DMA_CHPADDR(dma, ch) DMA_CHPADDR((dma), (ch))
 #define GD32_DMA_CHMADDR(dma, ch) DMA_CHMADDR((dma), (ch))
 
@@ -67,7 +88,7 @@ struct dma_gd32_config {
 	uint32_t channels;
 	uint16_t clkid;
 	bool mem2mem;
-#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1)
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1) || DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
 	struct reset_dt_spec reset;
 #endif
 	void (*irq_configure)(void);
@@ -77,6 +98,10 @@ struct dma_gd32_channel {
 	dma_callback_t callback;
 	void *user_data;
 	uint32_t direction;
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	uint32_t width;
+	bool error_callback_dis;
+#endif
 	bool busy;
 };
 
@@ -98,68 +123,102 @@ struct dma_gd32_srcdst_config {
 static inline void
 gd32_dma_periph_increase_enable(uint32_t reg, dma_channel_enum ch)
 {
-	GD32_DMA_CHCTL(reg, ch) |= DMA_CHXCTL_PNAGA;
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	GD32_DMA_CHCFG(reg, ch) = (GD32_DMA_CHCFG(reg, ch) & ~DMA_CHXCTL1_PNAGA) |
+				  CHCTL1_PNAGA(1U);
+#else
+	GD32_DMA_CHCFG(reg, ch) |= DMA_CHXCTL_PNAGA;
+#endif
 }
 
 static inline void
 gd32_dma_periph_increase_disable(uint32_t reg, dma_channel_enum ch)
 {
-	GD32_DMA_CHCTL(reg, ch) &= ~DMA_CHXCTL_PNAGA;
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	GD32_DMA_CHCFG(reg, ch) &= ~DMA_CHXCTL1_PNAGA;
+#else
+	GD32_DMA_CHCFG(reg, ch) &= ~DMA_CHXCTL_PNAGA;
+#endif
 }
 
 static inline void
 gd32_dma_transfer_set_memory_to_memory(uint32_t reg, dma_channel_enum ch)
 {
-	GD32_DMA_CHCTL(reg, ch) |= GD32_DMA_CHXCTL_M2M;
-	GD32_DMA_CHCTL(reg, ch) &= ~GD32_DMA_CHXCTL_DIR;
+	GD32_DMA_CHCFG(reg, ch) |= GD32_DMA_CHXCTL_M2M;
+	GD32_DMA_CHCFG(reg, ch) &= ~GD32_DMA_CHXCTL_DIR;
 }
 
 static inline void
 gd32_dma_transfer_set_memory_to_periph(uint32_t reg, dma_channel_enum ch)
 {
-	GD32_DMA_CHCTL(reg, ch) &= ~GD32_DMA_CHXCTL_M2M;
-	GD32_DMA_CHCTL(reg, ch) |= GD32_DMA_CHXCTL_DIR;
+	GD32_DMA_CHCFG(reg, ch) &= ~GD32_DMA_CHXCTL_M2M;
+	GD32_DMA_CHCFG(reg, ch) |= GD32_DMA_CHXCTL_DIR;
 }
 
 static inline void
 gd32_dma_transfer_set_periph_to_memory(uint32_t reg, dma_channel_enum ch)
 {
-	GD32_DMA_CHCTL(reg, ch) &= ~GD32_DMA_CHXCTL_M2M;
-	GD32_DMA_CHCTL(reg, ch) &= ~GD32_DMA_CHXCTL_DIR;
+	GD32_DMA_CHCFG(reg, ch) &= ~GD32_DMA_CHXCTL_M2M;
+	GD32_DMA_CHCFG(reg, ch) &= ~GD32_DMA_CHXCTL_DIR;
 }
 
 static inline void
 gd32_dma_memory_increase_enable(uint32_t reg, dma_channel_enum ch)
 {
-	GD32_DMA_CHCTL(reg, ch) |= DMA_CHXCTL_MNAGA;
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	GD32_DMA_CHCFG(reg, ch) = (GD32_DMA_CHCFG(reg, ch) & ~DMA_CHXCTL1_MNAGA) |
+				  CHCTL1_MNAGA(1U);
+#else
+	GD32_DMA_CHCFG(reg, ch) |= DMA_CHXCTL_MNAGA;
+#endif
 }
 
 static inline void
 gd32_dma_memory_increase_disable(uint32_t reg, dma_channel_enum ch)
 {
-	GD32_DMA_CHCTL(reg, ch) &= ~DMA_CHXCTL_MNAGA;
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	GD32_DMA_CHCFG(reg, ch) &= ~DMA_CHXCTL1_MNAGA;
+#else
+	GD32_DMA_CHCFG(reg, ch) &= ~DMA_CHXCTL_MNAGA;
+#endif
 }
 
 static inline void
 gd32_dma_circulation_enable(uint32_t reg, dma_channel_enum ch)
 {
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	GD32_DMA_CHCTL(reg, ch) |= DMA_CHXCTL0_CMEN;
+#else
 	GD32_DMA_CHCTL(reg, ch) |= DMA_CHXCTL_CMEN;
+#endif
 }
 
 static inline void
 gd32_dma_circulation_disable(uint32_t reg, dma_channel_enum ch)
 {
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	GD32_DMA_CHCTL(reg, ch) &= ~DMA_CHXCTL0_CMEN;
+#else
 	GD32_DMA_CHCTL(reg, ch) &= ~DMA_CHXCTL_CMEN;
+#endif
 }
 
 static inline void gd32_dma_channel_enable(uint32_t reg, dma_channel_enum ch)
 {
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	GD32_DMA_CHCTL(reg, ch) |= DMA_CHXCTL0_CHEN;
+#else
 	GD32_DMA_CHCTL(reg, ch) |= DMA_CHXCTL_CHEN;
+#endif
 }
 
 static inline void gd32_dma_channel_disable(uint32_t reg, dma_channel_enum ch)
 {
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	GD32_DMA_CHCTL(reg, ch) &= ~DMA_CHXCTL0_CHEN;
+#else
 	GD32_DMA_CHCTL(reg, ch) &= ~DMA_CHXCTL_CHEN;
+#endif
 }
 
 static inline void
@@ -177,25 +236,34 @@ gd32_dma_interrupt_disable(uint32_t reg, dma_channel_enum ch, uint32_t source)
 static inline void
 gd32_dma_priority_config(uint32_t reg, dma_channel_enum ch, uint32_t priority)
 {
-	uint32_t ctl = GD32_DMA_CHCTL(reg, ch);
-
-	GD32_DMA_CHCTL(reg, ch) = (ctl & (~DMA_CHXCTL_PRIO)) | priority;
+	uint32_t ctl = GD32_DMA_CHCFG(reg, ch);
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	GD32_DMA_CHCFG(reg, ch) = (ctl & ~DMA_CHXCTL1_PRIO) | priority;
+#else
+	GD32_DMA_CHCFG(reg, ch) = (ctl & ~DMA_CHXCTL_PRIO) | priority;
+#endif
 }
 
 static inline void
 gd32_dma_memory_width_config(uint32_t reg, dma_channel_enum ch, uint32_t mwidth)
 {
-	uint32_t ctl = GD32_DMA_CHCTL(reg, ch);
-
-	GD32_DMA_CHCTL(reg, ch) = (ctl & (~DMA_CHXCTL_MWIDTH)) | mwidth;
+	uint32_t ctl = GD32_DMA_CHCFG(reg, ch);
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	GD32_DMA_CHCFG(reg, ch) = (ctl & ~DMA_CHXCTL1_MWIDTH) | mwidth;
+#else
+	GD32_DMA_CHCFG(reg, ch) = (ctl & ~DMA_CHXCTL_MWIDTH) | mwidth;
+#endif
 }
 
 static inline void
 gd32_dma_periph_width_config(uint32_t reg, dma_channel_enum ch, uint32_t pwidth)
 {
-	uint32_t ctl = GD32_DMA_CHCTL(reg, ch);
-
-	GD32_DMA_CHCTL(reg, ch) = (ctl & (~DMA_CHXCTL_PWIDTH)) | pwidth;
+	uint32_t ctl = GD32_DMA_CHCFG(reg, ch);
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	GD32_DMA_CHCFG(reg, ch) = (ctl & ~DMA_CHXCTL1_PWIDTH) | pwidth;
+#else
+	GD32_DMA_CHCFG(reg, ch) = (ctl & ~DMA_CHXCTL_PWIDTH) | pwidth;
+#endif
 }
 
 #if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1)
@@ -244,7 +312,13 @@ gd32_dma_transfer_number_get(uint32_t reg, dma_channel_enum ch)
 static inline void
 gd32_dma_interrupt_flag_clear(uint32_t reg, dma_channel_enum ch, uint32_t flag)
 {
-#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1)
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	if (ch < 6U) {
+		DMA_INTC0(reg) = DMA_FLAG_ADD(flag, ch);
+	} else {
+		DMA_INTC1(reg) = DMA_FLAG_ADD(flag, ch - 6U);
+	}
+#elif DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1)
 	if (ch < DMA_CH4) {
 		DMA_INTC0(reg) |= DMA_FLAG_ADD(flag, ch);
 	} else {
@@ -258,7 +332,13 @@ gd32_dma_interrupt_flag_clear(uint32_t reg, dma_channel_enum ch, uint32_t flag)
 static inline void
 gd32_dma_flag_clear(uint32_t reg, dma_channel_enum ch, uint32_t flag)
 {
-#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1)
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	if (ch < 6U) {
+		DMA_INTC0(reg) = DMA_FLAG_ADD(flag, ch);
+	} else {
+		DMA_INTC1(reg) = DMA_FLAG_ADD(flag, ch - 6U);
+	}
+#elif DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1)
 	if (ch < DMA_CH4) {
 		DMA_INTC0(reg) |= DMA_FLAG_ADD(flag, ch);
 	} else {
@@ -272,7 +352,12 @@ gd32_dma_flag_clear(uint32_t reg, dma_channel_enum ch, uint32_t flag)
 static inline uint32_t
 gd32_dma_interrupt_flag_get(uint32_t reg, dma_channel_enum ch, uint32_t flag)
 {
-#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1)
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	if (ch < 6U) {
+		return DMA_INTF0(reg) & DMA_FLAG_ADD(flag, ch);
+	}
+	return DMA_INTF1(reg) & DMA_FLAG_ADD(flag, ch - 6U);
+#elif DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1)
 	if (ch < DMA_CH4) {
 		return (DMA_INTF0(reg) & DMA_FLAG_ADD(flag, ch));
 	} else {
@@ -285,6 +370,23 @@ gd32_dma_interrupt_flag_get(uint32_t reg, dma_channel_enum ch, uint32_t flag)
 
 static inline void gd32_dma_deinit(uint32_t reg, dma_channel_enum ch)
 {
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	gd32_dma_channel_disable(reg, ch);
+	DMA_CHCTL0(reg, ch) = DMA_CHCTL0_RESET_VALUE;
+	DMA_CHCTL1(reg, ch) = DMA_CHCTL1_RESET_VALUE;
+	DMA_CHCNT(reg, ch) = DMA_CHCNT_RESET_VALUE;
+	DMA_CHPADDR(reg, ch) = DMA_CHPADDR_RESET_VALUE;
+	DMA_CHMADDR(reg, ch) = DMA_CHMADDR_RESET_VALUE;
+	DMA_CHLADDR(reg, ch) = DMA_CHLADDR_RESET_VALUE;
+	DMA_CHBCNT(reg, ch) = DMA_CHBCNT_RESET_VALUE;
+	DMA_CHPABOFS(reg, ch) = DMA_CHPABOFS_RESET_VALUE;
+	DMA_CHMABOFS(reg, ch) = DMA_CHMABOFS_RESET_VALUE;
+	if (ch == 0U) {
+		DMA_CH0PAOFS(reg) = DMA_CH0PAOFS_RESET_VALUE;
+		DMA_CH0MAOFS(reg) = DMA_CH0MAOFS_RESET_VALUE;
+	}
+	gd32_dma_interrupt_flag_clear(reg, ch, DMA_CHINTF_RESET_VALUE);
+#else
 	GD32_DMA_CHCTL(reg, ch) &= ~DMA_CHXCTL_CHEN;
 
 	GD32_DMA_CHCTL(reg, ch) = DMA_CHCTL_RESET_VALUE;
@@ -303,6 +405,7 @@ static inline void gd32_dma_deinit(uint32_t reg, dma_channel_enum ch)
 	GD32_DMA_CHMADDR(reg, ch) = DMA_CHMADDR_RESET_VALUE;
 	GD32_DMA_INTC(reg) |= DMA_FLAG_ADD(DMA_CHINTF_RESET_VALUE, ch);
 #endif
+#endif /* gd_gd32_dma_v2 */
 }
 
 /*
@@ -311,11 +414,18 @@ static inline void gd32_dma_deinit(uint32_t reg, dma_channel_enum ch)
 
 static inline uint32_t dma_gd32_priority(uint32_t prio)
 {
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	return CHCTL1_PRIO(prio);
+#else
 	return CHCTL_PRIO(prio);
+#endif
 }
 
 static inline uint32_t dma_gd32_memory_width(uint32_t width)
 {
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	return CHCTL1_MWIDTH(width == 4U ? 2U : width == 2U ? 1U : 0U);
+#else
 	switch (width) {
 	case 4:
 		return CHCTL_MWIDTH(2);
@@ -324,10 +434,14 @@ static inline uint32_t dma_gd32_memory_width(uint32_t width)
 	default:
 		return CHCTL_MWIDTH(0);
 	}
+#endif
 }
 
 static inline uint32_t dma_gd32_periph_width(uint32_t width)
 {
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	return CHCTL1_PWIDTH(width == 4U ? 2U : width == 2U ? 1U : 0U);
+#else
 	switch (width) {
 	case 4:
 		return CHCTL_PWIDTH(2);
@@ -336,7 +450,17 @@ static inline uint32_t dma_gd32_periph_width(uint32_t width)
 	default:
 		return CHCTL_PWIDTH(0);
 	}
+#endif
 }
+
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+static bool dma_gd32_transfer_valid(uint32_t src, uint32_t dst, size_t size, uint32_t width)
+{
+	return (width == 1U || width == 2U || width == 4U) && size != 0U &&
+	       (src % width) == 0U && (dst % width) == 0U && (size % width) == 0U &&
+	       (size / width) <= DMA_CHXCNT_CNT;
+}
+#endif
 
 /*
  * API functions
@@ -351,6 +475,19 @@ static int dma_gd32_config(const struct device *dev, uint32_t channel,
 	struct dma_gd32_srcdst_config dst_cfg;
 	struct dma_gd32_srcdst_config *memory_cfg = NULL;
 	struct dma_gd32_srcdst_config *periph_cfg = NULL;
+
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	if (channel >= cfg->channels || dma_cfg == NULL || dma_cfg->head_block == NULL) {
+		return -EINVAL;
+	}
+	if (data->channels[channel].busy) {
+		return -EBUSY;
+	}
+	if (dma_cfg->half_complete_callback_en || dma_cfg->cyclic ||
+	    dma_cfg->head_block->source_reload_en || dma_cfg->head_block->dest_reload_en) {
+		return -ENOTSUP;
+	}
+#endif
 
 	if (channel >= cfg->channels) {
 		LOG_ERR("channel must be < %" PRIu32 " (%" PRIu32 ")",
@@ -405,6 +542,18 @@ static int dma_gd32_config(const struct device *dev, uint32_t channel,
 			dma_cfg->dest_data_size);
 		return -EINVAL;
 	}
+
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	if (dma_cfg->source_data_size != dma_cfg->dest_data_size) {
+		return -ENOTSUP;
+	}
+	if (!dma_gd32_transfer_valid(dma_cfg->head_block->source_address,
+				      dma_cfg->head_block->dest_address,
+				      dma_cfg->head_block->block_size,
+				      dma_cfg->source_data_size)) {
+		return -EINVAL;
+	}
+#endif
 
 	if (dma_cfg->channel_direction > PERIPHERAL_TO_MEMORY) {
 		LOG_ERR("channel_direction must be MEMORY_TO_MEMORY, "
@@ -471,8 +620,13 @@ static int dma_gd32_config(const struct device *dev, uint32_t channel,
 		gd32_dma_periph_increase_disable(cfg->reg, channel);
 	}
 
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	gd32_dma_transfer_number_config(cfg->reg, channel,
+					dma_cfg->head_block->block_size / periph_cfg->width);
+#else
 	gd32_dma_transfer_number_config(cfg->reg, channel,
 					dma_cfg->head_block->block_size);
+#endif
 	gd32_dma_priority_config(cfg->reg, channel,
 				 dma_gd32_priority(dma_cfg->channel_priority));
 	gd32_dma_memory_width_config(cfg->reg, channel,
@@ -492,6 +646,10 @@ static int dma_gd32_config(const struct device *dev, uint32_t channel,
 	data->channels[channel].callback = dma_cfg->dma_callback;
 	data->channels[channel].user_data = dma_cfg->user_data;
 	data->channels[channel].direction = dma_cfg->channel_direction;
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	data->channels[channel].width = periph_cfg->width;
+	data->channels[channel].error_callback_dis = dma_cfg->error_callback_dis;
+#endif
 
 	return 0;
 }
@@ -512,9 +670,18 @@ static int dma_gd32_reload(const struct device *dev, uint32_t ch, uint32_t src,
 		return -EBUSY;
 	}
 
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	if (!dma_gd32_transfer_valid(src, dst, size, data->channels[ch].width)) {
+		return -EINVAL;
+	}
+#endif
 	gd32_dma_channel_disable(cfg->reg, ch);
 
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	gd32_dma_transfer_number_config(cfg->reg, ch, size / data->channels[ch].width);
+#else
 	gd32_dma_transfer_number_config(cfg->reg, ch, size);
+#endif
 
 	switch (data->channels[ch].direction) {
 	case MEMORY_TO_MEMORY:
@@ -528,7 +695,9 @@ static int dma_gd32_reload(const struct device *dev, uint32_t ch, uint32_t src,
 		break;
 	}
 
+#if !DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
 	gd32_dma_channel_enable(cfg->reg, ch);
+#endif
 
 	return 0;
 }
@@ -544,10 +713,14 @@ static int dma_gd32_start(const struct device *dev, uint32_t ch)
 		return -EINVAL;
 	}
 
-	gd32_dma_interrupt_enable(cfg->reg, ch,
-				  DMA_CHXCTL_FTFIE | GD32_DMA_INTERRUPT_ERRORS);
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	data->channels[ch].busy = true;
+	GD32_DMA_CHCTL(cfg->reg, ch) |= GD32_DMA_IRQ_ENABLES | DMA_CHXCTL0_CHEN;
+#else
+	gd32_dma_interrupt_enable(cfg->reg, ch, GD32_DMA_IRQ_ENABLES);
 	gd32_dma_channel_enable(cfg->reg, ch);
 	data->channels[ch].busy = true;
+#endif
 
 	return 0;
 }
@@ -563,11 +736,14 @@ static int dma_gd32_stop(const struct device *dev, uint32_t ch)
 		return -EINVAL;
 	}
 
-	gd32_dma_interrupt_disable(
-		cfg->reg, ch, DMA_CHXCTL_FTFIE | GD32_DMA_INTERRUPT_ERRORS);
-	gd32_dma_interrupt_flag_clear(cfg->reg, ch,
-				      DMA_FLAG_FTF | GD32_DMA_FLAG_ERRORS);
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	GD32_DMA_CHCTL(cfg->reg, ch) &= ~(GD32_DMA_IRQ_ENABLES | DMA_CHXCTL0_CHEN);
+	gd32_dma_interrupt_flag_clear(cfg->reg, ch, DMA_CHINTF_RESET_VALUE);
+#else
+	gd32_dma_interrupt_disable(cfg->reg, ch, GD32_DMA_IRQ_ENABLES);
+	gd32_dma_interrupt_flag_clear(cfg->reg, ch, DMA_FLAG_FTF | GD32_DMA_FLAG_ERRORS);
 	gd32_dma_channel_disable(cfg->reg, ch);
+#endif
 	data->channels[ch].busy = false;
 
 	return 0;
@@ -585,7 +761,12 @@ static int dma_gd32_get_status(const struct device *dev, uint32_t ch,
 		return -EINVAL;
 	}
 
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	stat->pending_length = (gd32_dma_transfer_number_get(cfg->reg, ch) & DMA_CHXCNT_CNT) *
+			       data->channels[ch].width;
+#else
 	stat->pending_length = gd32_dma_transfer_number_get(cfg->reg, ch);
+#endif
 	stat->dir = data->channels[ch].direction;
 	stat->busy = data->channels[ch].busy;
 
@@ -614,13 +795,12 @@ static int dma_gd32_init(const struct device *dev)
 	(void)clock_control_on(GD32_CLOCK_CONTROLLER,
 			       (clock_control_subsys_t)&cfg->clkid);
 
-#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1)
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1) || DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
 	(void)reset_line_toggle_dt(&cfg->reset);
 #endif
 
 	for (uint32_t i = 0; i < cfg->channels; i++) {
-		gd32_dma_interrupt_disable(cfg->reg, i,
-			   DMA_CHXCTL_FTFIE | GD32_DMA_INTERRUPT_ERRORS);
+		gd32_dma_interrupt_disable(cfg->reg, i, GD32_DMA_IRQ_ENABLES);
 		gd32_dma_deinit(cfg->reg, i);
 	}
 
@@ -649,13 +829,19 @@ static void dma_gd32_ch_isr(const struct device *dev, uint32_t ch)
 		err = -EIO;
 	}
 
-	gd32_dma_interrupt_flag_clear(cfg->reg, ch,
-				      DMA_FLAG_FTF | GD32_DMA_FLAG_ERRORS);
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	gd32_dma_interrupt_flag_clear(cfg->reg, ch, DMA_CHINTF_RESET_VALUE);
+#else
+	gd32_dma_interrupt_flag_clear(cfg->reg, ch, DMA_FLAG_FTF | GD32_DMA_FLAG_ERRORS);
+#endif
 	data->channels[ch].busy = false;
 
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+	if (data->channels[ch].callback && (!err || !data->channels[ch].error_callback_dis)) {
+#else
 	if (data->channels[ch].callback) {
-		data->channels[ch].callback(dev, data->channels[ch].user_data,
-					    ch, err);
+#endif
+		data->channels[ch].callback(dev, data->channels[ch].user_data, ch, err);
 	}
 }
 
@@ -686,7 +872,16 @@ static DEVICE_API(dma, dma_gd32_driver_api) = {
 
 #define CONFIGURE_ALL_IRQS(inst, n) LISTIFY(n, IRQ_CONFIGURE, (), inst)
 
+#if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2)
+#define GD32_DMA_ASSERT_IRQS(inst) \
+	BUILD_ASSERT(DT_NUM_IRQS(DT_DRV_INST(inst)) == DT_INST_PROP(inst, dma_channels), \
+		     "one interrupt per DMA channel is required");
+#else
+#define GD32_DMA_ASSERT_IRQS(inst)
+#endif
+
 #define GD32_DMA_INIT(inst)                                                    \
+	GD32_DMA_ASSERT_IRQS(inst)                                             \
 	LISTIFY(DT_NUM_IRQS(DT_DRV_INST(inst)),                                \
 		DMA_GD32_CH_ISR_DECLARE, (), inst)                             \
 	static void dma_gd32##inst##_irq_configure(void)                       \
@@ -699,6 +894,8 @@ static DEVICE_API(dma, dma_gd32_driver_api) = {
 		.clkid = DT_INST_CLOCKS_CELL(inst, id),                        \
 		.mem2mem = DT_INST_PROP(inst, gd_mem2mem),                     \
 		IF_ENABLED(DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v1),          \
+			   (.reset = RESET_DT_SPEC_INST_GET(inst),))           \
+		IF_ENABLED(DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_dma_v2),          \
 			   (.reset = RESET_DT_SPEC_INST_GET(inst),))           \
 		.irq_configure = dma_gd32##inst##_irq_configure,               \
 	};                                                                     \

@@ -23,6 +23,7 @@
 
 #define GD32_APB2RST_OFFSET 0x0CU
 #define GD32_APB1RST_OFFSET 0x10U
+#define GD32_AHBRST_OFFSET  0x28U
 
 /** @} */
 
@@ -30,6 +31,11 @@
  * @name Reset definitions for peripherals
  * @{
  */
+
+/* AHB peripherals */
+#define GD32_RESET_DMA0    GD32_RESET_CONFIG(AHBRST, 0U)
+#define GD32_RESET_DMA1    GD32_RESET_CONFIG(AHBRST, 1U)
+#define GD32_RESET_DMAMUX  GD32_RESET_CONFIG(AHBRST, 11U)
 
 /* APB1 peripherals */
 #define GD32_RESET_TIMER1  GD32_RESET_CONFIG(APB1RST, 0U)

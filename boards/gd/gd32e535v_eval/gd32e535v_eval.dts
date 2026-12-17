@@ -8,6 +8,7 @@
 
 #include <gd/gd32e53x/gd32e535ve.dtsi>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
+#include <zephyr/dt-bindings/dma/gd32_dma.h>
 #include "gd32e535v_eval-pinctrl.dtsi"
 
 / {
@@ -65,14 +66,36 @@
 	aliases {
 		led0 = &led1;
 		sw0 = &key_wakeup;
+		eeprom-0 = &eeprom0;
+		spi-flash0 = &spi_flash0;
 	};
+};
+
+&gpioa {
+	status = "okay";
+};
+
+&gpiob {
+	status = "okay";
 };
 
 &gpioc {
 	status = "okay";
 };
 
-&gpioa {
+&gpiod {
+	status = "okay";
+};
+
+&dma0 {
+	status = "okay";
+};
+
+&dma1 {
+	status = "okay";
+};
+
+&dmamux {
 	status = "okay";
 };
 
@@ -81,4 +104,59 @@
 	current-speed = <115200>;
 	pinctrl-0 = <&usart0_default>;
 	pinctrl-names = "default";
+	dmas = <&dmamux 6 20 (GD32_DMA_PERIPH_RX | GD32_DMA_PRIORITY_HIGH)>,
+	       <&dmamux 7 21 (GD32_DMA_PERIPH_TX | GD32_DMA_PRIORITY_HIGH)>;
+	dma-names = "rx", "tx";
+};
+
+/* PB7/PA3 are shared with the OSPI PSRAM/flash CLK/DQS nets; enable USART1 from an overlay. */
+&usart1 {
+	status = "disabled";
+	current-speed = <115200>;
+	pinctrl-0 = <&usart1_default>;
+	pinctrl-names = "default";
+	dmas = <&dmamux 4 23 (GD32_DMA_PERIPH_TX | GD32_DMA_PRIORITY_HIGH)>,
+	       <&dmamux 5 22 (GD32_DMA_PERIPH_RX | GD32_DMA_PRIORITY_HIGH)>;
+	dma-names = "tx", "rx";
+};
+
+/* JP15/JP16 must be set to I2C */
+&i2c0 {
+	status = "okay";
+	pinctrl-0 = <&i2c0_default>;
+	pinctrl-names = "default";
+	clock-frequency = <I2C_BITRATE_FAST>;
+	/* request IDs: DMA_REQUEST_I2C0_TX = 17, DMA_REQUEST_I2C0_RX = 16 */
+	dmas = <&dmamux 3 17 (GD32_DMA_PERIPH_TX | GD32_DMA_PRIORITY_HIGH)>,
+	       <&dmamux 2 16 (GD32_DMA_PERIPH_RX | GD32_DMA_PRIORITY_HIGH)>;
+	dma-names = "tx", "rx";
+
+	eeprom0: eeprom@50 {
+		compatible = "atmel,at24";
+		reg = <0x50>;
+		size = <256>;
+		pagesize = <8>;
+		address-width = <8>;
+		timeout = <5>;
+	};
+};
+
+/* JP17 must be set to SPI */
+&spi3 {
+	status = "okay";
+	pinctrl-0 = <&spi3_default>;
+	pinctrl-names = "default";
+	cs-gpios = <&gpiob 10 GPIO_ACTIVE_LOW>;
+	/* request IDs: DMA_REQUEST_SPI3_RX = 119, DMA_REQUEST_SPI3_TX = 120 */
+	dmas = <&dmamux 0 119 (GD32_DMA_PERIPH_RX | GD32_DMA_PRIORITY_HIGH)>,
+	       <&dmamux 1 120 (GD32_DMA_PERIPH_TX | GD32_DMA_PRIORITY_HIGH)>;
+	dma-names = "rx", "tx";
+
+	spi_flash0: gd25q16@0 {
+		compatible = "jedec,spi-nor";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		size = <DT_SIZE_M(16)>;
+		jedec-id = [c8 40 15];
+	};
 };
