@@ -122,3 +122,33 @@
 		jedec-id = [c8 40 15];
 	};
 };
+
+&hxtal {
+	clock-frequency = <DT_FREQ_M(25)>;
+	status = "okay";
+};
+
+/* Temporary: shares the pin with I2C1 SDA */
+&ckout0 {
+	clocks = <&cctl GD32_CKOUT0SRC_PLLP>;
+	clock-names = "clksel";
+	prescaler = <GD32_CKOUT0_DIV4>;
+	pinctrl-0 = <&ckout0_default>;
+	pinctrl-names = "default";
+	status = "disabled";
+};
+
+&pll {
+	pll-psc = <25>;
+	pll-n = <400>;
+	pll-p = <2>;
+	status = "okay";
+};
+
+&rcu {
+	clocks = <&pll>;
+	clock-frequency = <DT_FREQ_M(200)>;
+	ahb-prescaler = <1>;
+	apb1-prescaler = <4>;
+	apb2-prescaler = <2>;
+};
