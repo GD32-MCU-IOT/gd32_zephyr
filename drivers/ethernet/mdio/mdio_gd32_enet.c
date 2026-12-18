@@ -20,7 +20,7 @@ LOG_MODULE_REGISTER(mdio_gd32_enet, CONFIG_MDIO_LOG_LEVEL);
  * MDIO is embedded in the MAC's own registers, accessed via
  * enet_phy_write_read().
  */
-#if defined(CONFIG_SOC_SERIES_GD32H73X_75X)
+#if defined(CONFIG_SOC_SERIES_GD32H73X_75X) || defined(CONFIG_SOC_SERIES_GD32H77X_78X)
 #define gd32_enet_phy_write_read(base, direction, addr, reg, pval)                                 \
 	enet_phy_write_read((base), (direction), (addr), (reg), (pval))
 #else
