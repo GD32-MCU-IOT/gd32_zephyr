@@ -24,7 +24,6 @@
 			reg = <0>;
 			#address-cells = <1>;
 			#size-cells = <1>;
-			clock-frequency = <DT_FREQ_M(600)>;
 
 			mpu: mpu@e000ed90 {
 				compatible = "arm,armv7m-mpu";
@@ -33,44 +32,39 @@
 		};
 	};
 
-	soc {
-		rcu: reset-clock-controller@58024400 {
-			compatible = "gd,gd32-rcu";
-			reg = <0x58024400 0x400>;
-			status = "okay";
-
-			cctl: clock-controller {
-				compatible = "gd,gd32-cctl";
-				#clock-cells = <1>;
-				status = "okay";
-			};
-
-			rctl: reset-controller {
-				compatible = "gd,gd32-rctl";
-				#reset-cells = <1>;
-				status = "okay";
-			};
-		};
-
-		ckout0: clock-output-0 {
-			compatible = "gd,gd32-clock-ckout";
+	clocks {
+		irc64m: irc64m {
+			compatible = "fixed-clock";
+			#clock-cells = <0>;
+			clock-frequency = <DT_FREQ_M(64)>;
 			status = "disabled";
 		};
 
-		fmc: flash-controller@52002000 {
-			compatible = "gd,gd32-flash-controller";
-			reg = <0x52002000 0x400>;
+		hxtal: hxtal {
+			compatible = "gd,gd32-hxtal-clock";
+			#clock-cells = <0>;
+			status = "disabled";
+		};
 
-			#address-cells = <1>;
-			#size-cells = <1>;
-			ranges;
+		pll0: pll0 {
+			compatible = "gd,gd32h73x-75x-pll-clock";
+			#clock-cells = <0>;
+			clocks = <&hxtal>;
+			status = "disabled";
+		};
+	};
 
-			flash0: flash@8000000 {
-				compatible = "gd,gd32-nv-flash-v4", "soc-nv-flash";
-				write-block-size = <4>;
-				max-erase-time-ms = <1200>;
-				page-size = <DT_SIZE_K(4)>;
-			};
+	/* Instruction TCM RAM (64 KB from shared RAM, factory option bytes) */
+	itcm: memory@0 {
+		compatible = "zephyr,memory-region", "arm,itcm";
+		reg = <0x00000000 DT_SIZE_K(64)>;
+		zephyr,memory-region = "ITCM";
+	};
+
+	soc {
+		ckout0: clock-output-0 {
+			compatible = "gd,gd32-clock-ckout";
+			status = "disabled";
 		};
 
 		backup_sram: memory@38800000 {
@@ -81,13 +75,176 @@
 			status = "disabled";
 		};
 
-		usart0: usart@40011000 {
-			compatible = "gd,gd32-usart";
-			reg = <0x40011000 0x400>;
-			interrupts = <37 0>;
-			clocks = <&cctl GD32_CLOCK_USART0>;
-			resets = <&rctl GD32_RESET_USART0>;
+		timer1: timer@40000000 {
+			compatible = "gd,gd32-timer";
+			reg = <0x40000000 0x400>;
+			interrupts = <28 0>;
+			interrupt-names = "global";
+			clocks = <&cctl GD32_CLOCK_TIMER1>;
+			resets = <&rctl GD32_RESET_TIMER1>;
+			is-32bit;
+			channels = <4>;
 			status = "disabled";
+
+			pwm {
+				compatible = "gd,gd32-pwm";
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+		};
+
+		timer2: timer@40000400 {
+			compatible = "gd,gd32-timer";
+			reg = <0x40000400 0x400>;
+			interrupts = <29 0>;
+			interrupt-names = "global";
+			clocks = <&cctl GD32_CLOCK_TIMER2>;
+			resets = <&rctl GD32_RESET_TIMER2>;
+			channels = <4>;
+			status = "disabled";
+
+			pwm {
+				compatible = "gd,gd32-pwm";
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+		};
+
+		timer3: timer@40000800 {
+			compatible = "gd,gd32-timer";
+			reg = <0x40000800 0x400>;
+			interrupts = <30 0>;
+			interrupt-names = "global";
+			clocks = <&cctl GD32_CLOCK_TIMER3>;
+			resets = <&rctl GD32_RESET_TIMER3>;
+			channels = <4>;
+			status = "disabled";
+
+			pwm {
+				compatible = "gd,gd32-pwm";
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+		};
+
+		timer4: timer@40000c00 {
+			compatible = "gd,gd32-timer";
+			reg = <0x40000c00 0x400>;
+			interrupts = <50 0>;
+			interrupt-names = "global";
+			clocks = <&cctl GD32_CLOCK_TIMER4>;
+			resets = <&rctl GD32_RESET_TIMER4>;
+			is-32bit;
+			channels = <4>;
+			status = "disabled";
+
+			pwm {
+				compatible = "gd,gd32-pwm";
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+		};
+
+		timer5: timer@40001000 {
+			compatible = "gd,gd32-timer";
+			reg = <0x40001000 0x400>;
+			interrupts = <54 0>;
+			interrupt-names = "global";
+			clocks = <&cctl GD32_CLOCK_TIMER5>;
+			resets = <&rctl GD32_RESET_TIMER5>;
+			channels = <0>;
+			status = "disabled";
+		};
+
+		timer6: timer@40001400 {
+			compatible = "gd,gd32-timer";
+			reg = <0x40001400 0x400>;
+			interrupts = <55 0>;
+			interrupt-names = "global";
+			clocks = <&cctl GD32_CLOCK_TIMER6>;
+			resets = <&rctl GD32_RESET_TIMER6>;
+			channels = <0>;
+			status = "disabled";
+		};
+
+		dma0: dma@40020000 {
+			compatible = "gd,gd32-dma-v1";
+			reg = <0x40020000 0x400>;
+			interrupts = <11 0>, <12 0>, <13 0>, <14 0>,
+				     <15 0>, <16 0>, <17 0>, <47 0>;
+			clocks = <&cctl GD32_CLOCK_DMA0>;
+			resets = <&rctl GD32_RESET_DMA0>;
+			dma-channels = <8>;
+			gd,mem2mem;
+			#dma-cells = <4>;
+			status = "disabled";
+		};
+
+		dma1: dma@40020400 {
+			compatible = "gd,gd32-dma-v1";
+			reg = <0x40020400 0x400>;
+			interrupts = <56 0>, <57 0>, <58 0>, <59 0>,
+				     <60 0>, <68 0>, <69 0>, <70 0>;
+			clocks = <&cctl GD32_CLOCK_DMA1>;
+			resets = <&rctl GD32_RESET_DMA1>;
+			dma-channels = <8>;
+			gd,mem2mem;
+			#dma-cells = <4>;
+			status = "disabled";
+		};
+
+		dmamux: dmamux@40020800 {
+			compatible = "gd,gd32-dmamux";
+			#dma-cells = <3>;
+			reg = <0x40020800 0x400>;
+			interrupts = <102 0>;
+			clocks = <&cctl GD32_CLOCK_DMAMUX>;
+			dma-channels = <16>;
+			dma-generators = <8>;
+			dma-requests = <189>;
+			status = "disabled";
+		};
+
+		can0: can@4001a000 {
+			compatible = "gd,gd32-can-v2";
+			reg = <0x4001a000 0x1000>;
+			interrupts = <179 0>, <180 0>, <181 0>, <182 0>, <183 0>, <184 0>, <185 0>;
+			interrupt-names = "WAKE_UP", "MESSAGE_BUFFER", "BUS_OFF", "ERROR",
+					  "FAST_ERROR", "TX_WARNING", "RX_WARNING";
+			clocks = <&cctl GD32_CLOCK_CAN0>;
+			status = "disabled";
+			sjw = <1>;
+			sample-point = <800>;
+			sjw-data = <1>;
+			sample-point-data = <800>;
+		};
+
+		can1: can@4001b000 {
+			compatible = "gd,gd32-can-v2";
+			reg = <0x4001b000 0x1000>;
+			interrupts = <186 0>, <187 0>, <188 0>, <189 0>, <190 0>, <191 0>, <192 0>;
+			interrupt-names = "WAKE_UP", "MESSAGE_BUFFER", "BUS_OFF", "ERROR",
+					  "FAST_ERROR", "TX_WARNING", "RX_WARNING";
+			clocks = <&cctl GD32_CLOCK_CAN1>;
+			status = "disabled";
+			sjw = <1>;
+			sample-point = <800>;
+			sjw-data = <1>;
+			sample-point-data = <800>;
+		};
+
+		can2: can@4001c000 {
+			compatible = "gd,gd32-can-v2";
+			reg = <0x4001c000 0x1000>;
+			interrupts = <193 0>, <194 0>, <195 0>, <196 0>, <197 0>, <198 0>, <199 0>;
+			interrupt-names = "WAKE_UP", "MESSAGE_BUFFER", "BUS_OFF", "ERROR",
+					  "FAST_ERROR", "TX_WARNING", "RX_WARNING";
+			clocks = <&cctl GD32_CLOCK_CAN2>;
+			status = "disabled";
+			sjw = <1>;
+			sample-point = <800>;
+			sjw-data = <1>;
+			sample-point-data = <800>;
 		};
 
 		usart1: usart@40004400 {
@@ -126,12 +283,13 @@
 			status = "disabled";
 		};
 
-		usart5: usart@40011400 {
-			compatible = "gd,gd32-usart";
-			reg = <0x40011400 0x400>;
-			interrupts = <71 0>;
-			clocks = <&cctl GD32_CLOCK_USART5>;
-			resets = <&rctl GD32_RESET_USART5>;
+		dac: dac@40007400 {
+			compatible = "gd,gd32-dac";
+			reg = <0x40007400 0x400>;
+			clocks = <&cctl GD32_CLOCK_DAC>;
+			resets = <&rctl GD32_RESET_DAC>;
+			num-channels = <2>;
+			#io-channel-cells = <1>;
 			status = "disabled";
 		};
 
@@ -310,141 +468,62 @@
 			#size-cells = <0>;
 		};
 
-		exti: interrupt-controller@58000000 {
-			compatible = "gd,gd32-exti";
-			interrupt-controller;
-			#interrupt-cells = <1>;
-			#address-cells = <0>;
-			reg = <0x58000000 0x400>;
-			num-lines = <38>;
-			interrupts = <6 0>, <7 0>, <8 0>, <9 0>,
-				     <10 0>, <23 0>, <40 0>;
-			interrupt-names = "line0", "line1", "line2", "line3",
-					  "line4", "line5-9", "line10-15";
-			status = "okay";
+		timer22: timer@4000e000 {
+			compatible = "gd,gd32-timer";
+			reg = <0x4000e000 0x400>;
+			interrupts = <161 0>;
+			interrupt-names = "global";
+			clocks = <&cctl GD32_CLOCK_TIMER22>;
+			resets = <&rctl GD32_RESET_TIMER22>;
+			is-32bit;
+			channels = <4>;
+			status = "disabled";
+
+			pwm {
+				compatible = "gd,gd32-pwm";
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
 		};
 
-		fwdgt: watchdog@58004800 {
-			compatible = "gd,gd32-fwdgt";
-			reg = <0x58004800 0x400>;
+		timer23: timer@4000e400 {
+			compatible = "gd,gd32-timer";
+			reg = <0x4000e400 0x400>;
+			interrupts = <162 0>;
+			interrupt-names = "global";
+			clocks = <&cctl GD32_CLOCK_TIMER23>;
+			resets = <&rctl GD32_RESET_TIMER23>;
+			is-32bit;
+			channels = <4>;
+			status = "disabled";
+
+			pwm {
+				compatible = "gd,gd32-pwm";
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+		};
+
+		timer50: timer@4000f000 {
+			compatible = "gd,gd32-timer";
+			reg = <0x4000f000 0x400>;
+			interrupts = <170 0>;
+			interrupt-names = "global";
+			clocks = <&cctl GD32_CLOCK_TIMER50>;
+			resets = <&rctl GD32_RESET_TIMER50>;
+			channels = <0>;
 			status = "disabled";
 		};
 
-		wwdgt: watchdog@50003000 {
-			compatible = "gd,gd32-wwdgt";
-			reg = <0x50003000 0x400>;
-			clocks = <&cctl GD32_CLOCK_WWDGT>;
-			resets = <&rctl GD32_RESET_WWDGT>;
-			interrupts = <0 0>;
+		timer51: timer@4000f400 {
+			compatible = "gd,gd32-timer";
+			reg = <0x4000f400 0x400>;
+			interrupts = <171 0>;
+			interrupt-names = "global";
+			clocks = <&cctl GD32_CLOCK_TIMER51>;
+			resets = <&rctl GD32_RESET_TIMER51>;
+			channels = <0>;
 			status = "disabled";
-		};
-
-		pinctrl: pin-controller@58020000 {
-			compatible = "gd,gd32-pinctrl-af";
-			reg = <0x58020000 0x2c00>;
-			#address-cells = <1>;
-			#size-cells = <1>;
-			status = "okay";
-
-			gpioa: gpio@58020000 {
-				compatible = "gd,gd32-gpio";
-				gpio-controller;
-				#gpio-cells = <2>;
-				reg = <0x58020000 0x400>;
-				clocks = <&cctl GD32_CLOCK_GPIOA>;
-				resets = <&rctl GD32_RESET_GPIOA>;
-				status = "disabled";
-			};
-
-			gpiob: gpio@58020400 {
-				compatible = "gd,gd32-gpio";
-				gpio-controller;
-				#gpio-cells = <2>;
-				reg = <0x58020400 0x400>;
-				clocks = <&cctl GD32_CLOCK_GPIOB>;
-				resets = <&rctl GD32_RESET_GPIOB>;
-				status = "disabled";
-			};
-
-			gpioc: gpio@58020800 {
-				compatible = "gd,gd32-gpio";
-				gpio-controller;
-				#gpio-cells = <2>;
-				reg = <0x58020800 0x400>;
-				clocks = <&cctl GD32_CLOCK_GPIOC>;
-				resets = <&rctl GD32_RESET_GPIOC>;
-				status = "disabled";
-			};
-
-			gpiod: gpio@58020c00 {
-				compatible = "gd,gd32-gpio";
-				gpio-controller;
-				#gpio-cells = <2>;
-				reg = <0x58020c00 0x400>;
-				clocks = <&cctl GD32_CLOCK_GPIOD>;
-				resets = <&rctl GD32_RESET_GPIOD>;
-				status = "disabled";
-			};
-
-			gpioe: gpio@58021000 {
-				compatible = "gd,gd32-gpio";
-				gpio-controller;
-				#gpio-cells = <2>;
-				reg = <0x58021000 0x400>;
-				clocks = <&cctl GD32_CLOCK_GPIOE>;
-				resets = <&rctl GD32_RESET_GPIOE>;
-				status = "disabled";
-			};
-
-			gpiof: gpio@58021400 {
-				compatible = "gd,gd32-gpio";
-				gpio-controller;
-				#gpio-cells = <2>;
-				reg = <0x58021400 0x400>;
-				clocks = <&cctl GD32_CLOCK_GPIOF>;
-				resets = <&rctl GD32_RESET_GPIOF>;
-				status = "disabled";
-			};
-
-			gpiog: gpio@58021800 {
-				compatible = "gd,gd32-gpio";
-				gpio-controller;
-				#gpio-cells = <2>;
-				reg = <0x58021800 0x400>;
-				clocks = <&cctl GD32_CLOCK_GPIOG>;
-				resets = <&rctl GD32_RESET_GPIOG>;
-				status = "disabled";
-			};
-
-			gpioh: gpio@58021c00 {
-				compatible = "gd,gd32-gpio";
-				gpio-controller;
-				#gpio-cells = <2>;
-				reg = <0x58021c00 0x400>;
-				clocks = <&cctl GD32_CLOCK_GPIOH>;
-				resets = <&rctl GD32_RESET_GPIOH>;
-				status = "disabled";
-			};
-
-			gpioj: gpio@58022400 {
-				compatible = "gd,gd32-gpio";
-				gpio-controller;
-				#gpio-cells = <2>;
-				reg = <0x58022400 0x400>;
-				clocks = <&cctl GD32_CLOCK_GPIOJ>;
-				resets = <&rctl GD32_RESET_GPIOJ>;
-				status = "disabled";
-			};
-
-			gpiok: gpio@58022800 {
-				compatible = "gd,gd32-gpio";
-				gpio-controller;
-				#gpio-cells = <2>;
-				reg = <0x58022800 0x400>;
-				clocks = <&cctl GD32_CLOCK_GPIOK>;
-				resets = <&rctl GD32_RESET_GPIOK>;
-				status = "disabled";
-			};
 		};
 
 		timer0: timer@40010000 {
@@ -460,182 +539,397 @@
 
 			pwm {
 				compatible = "gd,gd32-pwm";
-				status = "disabled";
 				#pwm-cells = <3>;
+				status = "disabled";
 			};
 		};
 
-		timer1: timer@40000000 {
+		timer7: timer@40010400 {
 			compatible = "gd,gd32-timer";
-			reg = <0x40000000 0x400>;
-			interrupts = <28 0>;
-			interrupt-names = "global";
-			clocks = <&cctl GD32_CLOCK_TIMER1>;
-			resets = <&rctl GD32_RESET_TIMER1>;
-			is-32bit;
+			reg = <0x40010400 0x400>;
+			interrupts = <43 0>, <44 0>, <45 0>, <46 0>;
+			interrupt-names = "brk", "up", "trgcom", "cc";
+			clocks = <&cctl GD32_CLOCK_TIMER7>;
+			resets = <&rctl GD32_RESET_TIMER7>;
+			is-advanced;
 			channels = <4>;
 			status = "disabled";
 
 			pwm {
 				compatible = "gd,gd32-pwm";
-				status = "disabled";
 				#pwm-cells = <3>;
+				status = "disabled";
 			};
 		};
 
-		timer2: timer@40000400 {
+		usart0: usart@40011000 {
+			compatible = "gd,gd32-usart";
+			reg = <0x40011000 0x400>;
+			interrupts = <37 0>;
+			clocks = <&cctl GD32_CLOCK_USART0>;
+			resets = <&rctl GD32_RESET_USART0>;
+			status = "disabled";
+		};
+
+		usart5: usart@40011400 {
+			compatible = "gd,gd32-usart";
+			reg = <0x40011400 0x400>;
+			interrupts = <71 0>;
+			clocks = <&cctl GD32_CLOCK_USART5>;
+			resets = <&rctl GD32_RESET_USART5>;
+			status = "disabled";
+		};
+
+		timer14: timer@40014000 {
 			compatible = "gd,gd32-timer";
-			reg = <0x40000400 0x400>;
-			interrupts = <29 0>;
+			reg = <0x40014000 0x400>;
+			interrupts = <116 0>;
 			interrupt-names = "global";
-			clocks = <&cctl GD32_CLOCK_TIMER2>;
-			resets = <&rctl GD32_RESET_TIMER2>;
-			channels = <4>;
+			clocks = <&cctl GD32_CLOCK_TIMER14>;
+			resets = <&rctl GD32_RESET_TIMER14>;
+			channels = <2>;
 			status = "disabled";
 
 			pwm {
 				compatible = "gd,gd32-pwm";
-				status = "disabled";
 				#pwm-cells = <3>;
+				status = "disabled";
 			};
 		};
 
-		timer3: timer@40000800 {
+		timer15: timer@40014400 {
 			compatible = "gd,gd32-timer";
-			reg = <0x40000800 0x400>;
-			interrupts = <30 0>;
+			reg = <0x40014400 0x400>;
+			interrupts = <117 0>;
 			interrupt-names = "global";
-			clocks = <&cctl GD32_CLOCK_TIMER3>;
-			resets = <&rctl GD32_RESET_TIMER3>;
-			channels = <4>;
+			clocks = <&cctl GD32_CLOCK_TIMER15>;
+			resets = <&rctl GD32_RESET_TIMER15>;
+			channels = <1>;
 			status = "disabled";
 
 			pwm {
 				compatible = "gd,gd32-pwm";
-				status = "disabled";
 				#pwm-cells = <3>;
+				status = "disabled";
 			};
 		};
 
-		timer4: timer@40000c00 {
+		timer16: timer@40014800 {
 			compatible = "gd,gd32-timer";
-			reg = <0x40000c00 0x400>;
-			interrupts = <50 0>;
+			reg = <0x40014800 0x400>;
+			interrupts = <118 0>;
 			interrupt-names = "global";
-			clocks = <&cctl GD32_CLOCK_TIMER4>;
-			resets = <&rctl GD32_RESET_TIMER4>;
-			is-32bit;
-			channels = <4>;
+			clocks = <&cctl GD32_CLOCK_TIMER16>;
+			resets = <&rctl GD32_RESET_TIMER16>;
+			channels = <1>;
 			status = "disabled";
 
 			pwm {
 				compatible = "gd,gd32-pwm";
-				status = "disabled";
 				#pwm-cells = <3>;
+				status = "disabled";
 			};
 		};
 
-		timer5: timer@40001000 {
+		timer40: timer@4001d000 {
 			compatible = "gd,gd32-timer";
-			reg = <0x40001000 0x400>;
-			interrupts = <54 0>;
+			reg = <0x4001d000 0x400>;
+			interrupts = <165 0>;
 			interrupt-names = "global";
-			clocks = <&cctl GD32_CLOCK_TIMER5>;
-			resets = <&rctl GD32_RESET_TIMER5>;
-			channels = <0>;
+			clocks = <&cctl GD32_CLOCK_TIMER40>;
+			resets = <&rctl GD32_RESET_TIMER40>;
+			channels = <2>;
 			status = "disabled";
+
+			pwm {
+				compatible = "gd,gd32-pwm";
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
 		};
 
-		timer6: timer@40001400 {
+		timer41: timer@4001d400 {
 			compatible = "gd,gd32-timer";
-			reg = <0x40001400 0x400>;
-			interrupts = <55 0>;
+			reg = <0x4001d400 0x400>;
+			interrupts = <166 0>;
 			interrupt-names = "global";
-			clocks = <&cctl GD32_CLOCK_TIMER6>;
-			resets = <&rctl GD32_RESET_TIMER6>;
-			channels = <0>;
+			clocks = <&cctl GD32_CLOCK_TIMER41>;
+			resets = <&rctl GD32_RESET_TIMER41>;
+			channels = <2>;
+			status = "disabled";
+
+			pwm {
+				compatible = "gd,gd32-pwm";
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+		};
+
+		timer42: timer@4001d800 {
+			compatible = "gd,gd32-timer";
+			reg = <0x4001d800 0x400>;
+			interrupts = <167 0>;
+			interrupt-names = "global";
+			clocks = <&cctl GD32_CLOCK_TIMER42>;
+			resets = <&rctl GD32_RESET_TIMER42>;
+			channels = <2>;
+			status = "disabled";
+
+			pwm {
+				compatible = "gd,gd32-pwm";
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+		};
+
+		timer43: timer@4001dc00 {
+			compatible = "gd,gd32-timer";
+			reg = <0x4001dc00 0x400>;
+			interrupts = <168 0>;
+			interrupt-names = "global";
+			clocks = <&cctl GD32_CLOCK_TIMER43>;
+			resets = <&rctl GD32_RESET_TIMER43>;
+			channels = <2>;
+			status = "disabled";
+
+			pwm {
+				compatible = "gd,gd32-pwm";
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+		};
+
+		timer44: timer@4001f000 {
+			compatible = "gd,gd32-timer";
+			reg = <0x4001f000 0x400>;
+			interrupts = <169 0>;
+			interrupt-names = "global";
+			clocks = <&cctl GD32_CLOCK_TIMER44>;
+			resets = <&rctl GD32_RESET_TIMER44>;
+			channels = <2>;
+			status = "disabled";
+
+			pwm {
+				compatible = "gd,gd32-pwm";
+				#pwm-cells = <3>;
+				status = "disabled";
+			};
+		};
+
+		wwdgt: watchdog@50003000 {
+			compatible = "gd,gd32-wwdgt";
+			reg = <0x50003000 0x400>;
+			interrupts = <0 0>;
+			clocks = <&cctl GD32_CLOCK_WWDGT>;
+			resets = <&rctl GD32_RESET_WWDGT>;
 			status = "disabled";
 		};
 
-		dma0: dma@40020000 {
-			compatible = "gd,gd32-dma-v1";
-			reg = <0x40020000 0x400>;
-			interrupts = <11 0>, <12 0>, <13 0>, <14 0>,
-				     <15 0>, <16 0>, <17 0>, <47 0>;
-			clocks = <&cctl GD32_CLOCK_DMA0>;
-			resets = <&rctl GD32_RESET_DMA0>;
-			dma-channels = <8>;
-			gd,mem2mem;
-			#dma-cells = <4>;
+		fmc: flash-controller@52002000 {
+			compatible = "gd,gd32h73x-75x-flash-controller",
+				     "gd,gd32-flash-controller";
+			reg = <0x52002000 0x400>;
+			ranges;
+
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			flash0: flash@8000000 {
+				compatible = "gd,gd32-nv-flash", "soc-nv-flash";
+				/* 32-bit word */
+				write-block-size = <4>;
+				/* maximum erase time (ms) for a 4K page */
+				max-erase-time-ms = <1200>;
+				page-size = <DT_SIZE_K(4)>;
+				#address-cells = <1>;
+				#size-cells = <1>;
+			};
+		};
+
+		exti: interrupt-controller@58000000 {
+			compatible = "gd,gd32-exti";
+			reg = <0x58000000 0x400>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			#address-cells = <0>;
+			num-lines = <38>;
+			interrupts = <6 0>, <7 0>, <8 0>, <9 0>,
+				     <10 0>, <23 0>, <40 0>;
+			interrupt-names = "line0", "line1", "line2", "line3",
+					  "line4", "line5-9", "line10-15";
+		};
+
+		syscfg: syscfg@58000400 {
+			compatible = "gd,gd32-syscfg";
+			reg = <0x58000400 0x400>;
+			clocks = <&cctl GD32_CLOCK_SYSCFG>;
+		};
+
+		fwdgt: watchdog@58004800 {
+			compatible = "gd,gd32-fwdgt";
+			reg = <0x58004800 0x400>;
 			status = "disabled";
 		};
 
-		dma1: dma@40020400 {
-			compatible = "gd,gd32-dma-v1";
-			reg = <0x40020400 0x400>;
-			interrupts = <56 0>, <57 0>, <58 0>, <59 0>,
-				     <60 0>, <68 0>, <69 0>, <70 0>;
-			clocks = <&cctl GD32_CLOCK_DMA1>;
-			resets = <&rctl GD32_RESET_DMA1>;
-			dma-channels = <8>;
-			gd,mem2mem;
-			#dma-cells = <4>;
-			status = "disabled";
+		pinctrl: pin-controller@58020000 {
+			compatible = "gd,gd32-pinctrl-af";
+			reg = <0x58020000 0x2c00>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			status = "okay";
+
+			gpioa: gpio@58020000 {
+				compatible = "gd,gd32-gpio";
+				reg = <0x58020000 0x400>;
+				gpio-controller;
+				#gpio-cells = <2>;
+				clocks = <&cctl GD32_CLOCK_GPIOA>;
+				resets = <&rctl GD32_RESET_GPIOA>;
+				status = "disabled";
+			};
+
+			gpiob: gpio@58020400 {
+				compatible = "gd,gd32-gpio";
+				reg = <0x58020400 0x400>;
+				gpio-controller;
+				#gpio-cells = <2>;
+				clocks = <&cctl GD32_CLOCK_GPIOB>;
+				resets = <&rctl GD32_RESET_GPIOB>;
+				status = "disabled";
+			};
+
+			gpioc: gpio@58020800 {
+				compatible = "gd,gd32-gpio";
+				reg = <0x58020800 0x400>;
+				gpio-controller;
+				#gpio-cells = <2>;
+				clocks = <&cctl GD32_CLOCK_GPIOC>;
+				resets = <&rctl GD32_RESET_GPIOC>;
+				status = "disabled";
+			};
+
+			gpiod: gpio@58020c00 {
+				compatible = "gd,gd32-gpio";
+				reg = <0x58020c00 0x400>;
+				gpio-controller;
+				#gpio-cells = <2>;
+				clocks = <&cctl GD32_CLOCK_GPIOD>;
+				resets = <&rctl GD32_RESET_GPIOD>;
+				status = "disabled";
+			};
+
+			gpioe: gpio@58021000 {
+				compatible = "gd,gd32-gpio";
+				reg = <0x58021000 0x400>;
+				gpio-controller;
+				#gpio-cells = <2>;
+				clocks = <&cctl GD32_CLOCK_GPIOE>;
+				resets = <&rctl GD32_RESET_GPIOE>;
+				status = "disabled";
+			};
+
+			gpiof: gpio@58021400 {
+				compatible = "gd,gd32-gpio";
+				reg = <0x58021400 0x400>;
+				gpio-controller;
+				#gpio-cells = <2>;
+				clocks = <&cctl GD32_CLOCK_GPIOF>;
+				resets = <&rctl GD32_RESET_GPIOF>;
+				status = "disabled";
+			};
+
+			gpiog: gpio@58021800 {
+				compatible = "gd,gd32-gpio";
+				reg = <0x58021800 0x400>;
+				gpio-controller;
+				#gpio-cells = <2>;
+				clocks = <&cctl GD32_CLOCK_GPIOG>;
+				resets = <&rctl GD32_RESET_GPIOG>;
+				status = "disabled";
+			};
+
+			gpioh: gpio@58021c00 {
+				compatible = "gd,gd32-gpio";
+				reg = <0x58021c00 0x400>;
+				gpio-controller;
+				#gpio-cells = <2>;
+				clocks = <&cctl GD32_CLOCK_GPIOH>;
+				resets = <&rctl GD32_RESET_GPIOH>;
+				status = "disabled";
+			};
+
+			gpioj: gpio@58022400 {
+				compatible = "gd,gd32-gpio";
+				reg = <0x58022400 0x400>;
+				gpio-controller;
+				#gpio-cells = <2>;
+				clocks = <&cctl GD32_CLOCK_GPIOJ>;
+				resets = <&rctl GD32_RESET_GPIOJ>;
+				status = "disabled";
+			};
+
+			gpiok: gpio@58022800 {
+				compatible = "gd,gd32-gpio";
+				reg = <0x58022800 0x400>;
+				gpio-controller;
+				#gpio-cells = <2>;
+				clocks = <&cctl GD32_CLOCK_GPIOK>;
+				resets = <&rctl GD32_RESET_GPIOK>;
+				status = "disabled";
+			};
 		};
 
-		dmamux: dmamux@40020800 {
-			compatible = "gd,gd32-dmamux";
-			#dma-cells = <3>;
-			reg = <0x40020800 0x400>;
-			interrupts = <102 0>;
-			clocks = <&cctl GD32_CLOCK_DMAMUX>;
-			dma-channels = <16>;
-			dma-generators = <8>;
-			dma-requests = <189>;
-			status = "disabled";
-		};
+		rcu: reset-clock-controller@58024400 {
+			compatible = "gd,gd32h73x-75x-rcu", "gd,gd32-rcu";
+			reg = <0x58024400 0x400>;
+			/* IRC64M after reset; boards override with their clock tree */
+			clock-frequency = <DT_FREQ_M(64)>;
+			status = "okay";
 
-		can0: can@4001a000 {
-			compatible = "gd,gd32-can-v2";
-			reg = <0x4001a000 0x1000>;
-			interrupts = <179 0>, <180 0>, <181 0>, <182 0>, <183 0>, <184 0>, <185 0>;
-			interrupt-names = "WAKE_UP", "MESSAGE_BUFFER", "BUS_OFF", "ERROR",
-					  "FAST_ERROR", "TX_WARNING", "RX_WARNING";
-			clocks = <&cctl GD32_CLOCK_CAN0>;
-			status = "disabled";
-			sjw = <1>;
-			sample-point = <800>;
-			sjw-data = <1>;
-			sample-point-data = <800>;
-		};
+			cctl: clock-controller {
+				compatible = "gd,gd32-cctl";
+				#clock-cells = <1>;
+				status = "okay";
+			};
 
-		can1: can@4001b000 {
-			compatible = "gd,gd32-can-v2";
-			reg = <0x4001b000 0x1000>;
-			interrupts = <186 0>, <187 0>, <188 0>, <189 0>, <190 0>, <191 0>, <192 0>;
-			interrupt-names = "WAKE_UP", "MESSAGE_BUFFER", "BUS_OFF", "ERROR",
-					  "FAST_ERROR", "TX_WARNING", "RX_WARNING";
-			clocks = <&cctl GD32_CLOCK_CAN1>;
-			status = "disabled";
-			sjw = <1>;
-			sample-point = <800>;
-			sjw-data = <1>;
-			sample-point-data = <800>;
+			rctl: reset-controller {
+				compatible = "gd,gd32-rctl";
+				#reset-cells = <1>;
+				status = "okay";
+			};
 		};
+	};
 
-		can2: can@4001c000 {
-			compatible = "gd,gd32-can-v2";
-			reg = <0x4001c000 0x1000>;
-			interrupts = <193 0>, <194 0>, <195 0>, <196 0>, <197 0>, <198 0>, <199 0>;
-			interrupt-names = "WAKE_UP", "MESSAGE_BUFFER", "BUS_OFF", "ERROR",
-					  "FAST_ERROR", "TX_WARNING", "RX_WARNING";
-			clocks = <&cctl GD32_CLOCK_CAN2>;
-			status = "disabled";
-			sjw = <1>;
-			sample-point = <800>;
-			sjw-data = <1>;
-			sample-point-data = <800>;
-		};
+	/* Data TCM RAM (128 KB from shared RAM, factory option bytes) */
+	dtcm: memory@20000000 {
+		compatible = "zephyr,memory-region", "arm,dtcm";
+		reg = <0x20000000 DT_SIZE_K(128)>;
+		zephyr,memory-region = "DTCM";
+	};
+
+	/*
+	 * AXI SRAM: 512 KB dedicated + 320 KB from shared RAM (factory option bytes).
+	 * The shared RAM is split between AXI SRAM, ITCM and DTCM by the option
+	 * bytes, boards that change the split must override `sram0`, `itcm` and
+	 * `dtcm` together.
+	 */
+	sram0: memory@24000000 {
+		compatible = "mmio-sram";
+		reg = <0x24000000 DT_SIZE_K(832)>;
+	};
+
+	/* AHB SRAM0 */
+	sram1: memory@30000000 {
+		compatible = "zephyr,memory-region", "mmio-sram";
+		reg = <0x30000000 DT_SIZE_K(16)>;
+		zephyr,memory-region = "SRAM1";
+	};
+
+	/* AHB SRAM1 */
+	sram2: memory@30004000 {
+		compatible = "zephyr,memory-region", "mmio-sram";
+		reg = <0x30004000 DT_SIZE_K(16)>;
+		zephyr,memory-region = "SRAM2";
 	};
 };
 

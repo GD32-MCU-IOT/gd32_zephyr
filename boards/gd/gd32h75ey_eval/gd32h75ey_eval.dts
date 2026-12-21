@@ -8,6 +8,7 @@
 
 #include <gd/gd32h73x_75x/gd32h75eym.dtsi>
 #include "gd32h75ey_eval-pinctrl.dtsi"
+#include <zephyr/dt-bindings/input/input-event-codes.h>
 #include <zephyr/dt-bindings/adc/adc.h>
 #include <zephyr/dt-bindings/dma/gd32_dma.h>
 
@@ -44,6 +45,28 @@
 		};
 	};
 
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		wakeup_key: wakeup-key {
+			label = "WAKEUP_KEY";
+			gpios = <&gpioa 0 GPIO_ACTIVE_HIGH>;
+			zephyr,code = <INPUT_KEY_WAKEUP>;
+		};
+
+		tamper_key: tamper-key {
+			label = "TAMPER_KEY";
+			gpios = <&gpioc 13 GPIO_ACTIVE_HIGH>;
+			zephyr,code = <INPUT_KEY_0>;
+		};
+
+		user_key: user-key {
+			label = "USER_KEY";
+			gpios = <&gpioa 2 GPIO_ACTIVE_HIGH>;
+			zephyr,code = <INPUT_KEY_1>;
+		};
+	};
+
 	pwmleds {
 		compatible = "pwm-leds";
 
@@ -65,6 +88,9 @@
 		led0 = &led0;
 		led1 = &led1;
 		led2 = &led2;
+		sw0 = &user_key;
+		sw1 = &tamper_key;
+		sw2 = &wakeup_key;
 		watchdog0 = &fwdgt;
 		pwm-led1 = &pwm_led1;
 		pwm-led2 = &pwm_led2;
@@ -76,6 +102,40 @@
 		/* idx 0: ADC0 ch12 (PC2), idx 1: ADC1 ch2 (PF13), idx 2: ADC2 ch4 (PF5) */
 		io-channels = <&adc0 12>, <&adc1 2>, <&adc2 4>;
 	};
+};
+
+/* Disabled: PA8 is shared with TIMER0_CH0 (pwm0) */
+&ckout0 {
+	clocks = <&cctl GD32_CKOUT0SRC_PLL0P>;
+	clock-names = "clksel";
+	prescaler = <GD32_CKOUT0_DIV12>;
+	pinctrl-0 = <&ckout0_default>;
+	pinctrl-names = "default";
+	status = "disabled";
+};
+
+&hxtal {
+	clock-frequency = <DT_FREQ_M(25)>;
+	status = "okay";
+};
+
+&pll0 {
+	pll-psc = <5>;
+	pll-n = <120>;
+	pll-p = <1>;
+	pll-q = <2>;
+	pll-r = <2>;
+	status = "okay";
+};
+
+&rcu {
+	clocks = <&pll0>;
+	clock-frequency = <DT_FREQ_M(600)>;
+	ahb-prescaler = <2>;
+	apb1-prescaler = <2>;
+	apb2-prescaler = <1>;
+	apb3-prescaler = <2>;
+	apb4-prescaler = <2>;
 };
 
 &timer0 {
@@ -152,6 +212,12 @@
 	dma-names = "rx", "tx";
 };
 
+/*
+ * PA2 (TX) is shared with the USER key. Default images keep
+ * CONFIG_INPUT off, so user_key stays inactive. An image that
+ * enables CONFIG_INPUT_GPIO_KEYS must disable this node (or the
+ * user_key node) in its devicetree overlay to keep PA2 exclusive.
+ */
 &usart1 {
 	status = "okay";
 	current-speed = <115200>;
@@ -332,6 +398,12 @@
 	};
 };
 
+/*
+ * PA0 (CS) is shared with the WAKEUP key. Default images keep
+ * CONFIG_INPUT off, so wakeup_key stays inactive. An image that
+ * enables CONFIG_INPUT_GPIO_KEYS must disable this node (or the
+ * wakeup_key node) in its devicetree overlay to keep PA0 exclusive.
+ */
 &spi5 {
 	status = "okay";
 	pinctrl-0 = <&spi5_default>;
