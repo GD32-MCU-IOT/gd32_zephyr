@@ -25,4 +25,11 @@
 				 <SPI0_MISO_PB4>;
 		};
 	};
+
+	ckout0_default: ckout0_default {
+		group1 {
+			pinmux = <CK_OUT0_PA8>;
+			slew-rate = "max-speed-50mhz";
+		};
+	};
 };
