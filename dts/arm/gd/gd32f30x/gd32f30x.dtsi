@@ -8,6 +8,7 @@
 #include <freq.h>
 #include <arm/armv7-m.dtsi>
 #include <zephyr/dt-bindings/adc/adc.h>
+#include <zephyr/dt-bindings/adc/gd32f30x.h>
 #include <zephyr/dt-bindings/gpio/gpio.h>
 #include <zephyr/dt-bindings/pwm/pwm.h>
 #include <zephyr/dt-bindings/clock/gd32f30x-clocks.h>
@@ -152,6 +153,7 @@
 			compatible = "gd,gd32-adc";
 			reg = <0x40012400 0x400>;
 			interrupts = <18 0>;
+			rcu-clock-source = <GD32_RCU_ADCCK_APB2_DIV4>;
 			clocks = <&cctl GD32_CLOCK_ADC0>;
 			resets = <&rctl GD32_RESET_ADC0>;
 			channels = <16>;
@@ -163,6 +165,7 @@
 			compatible = "gd,gd32-adc";
 			reg = <0x40012800 0x400>;
 			interrupts = <18 0>;
+			rcu-clock-source = <GD32_RCU_ADCCK_APB2_DIV4>;
 			clocks = <&cctl GD32_CLOCK_ADC1>;
 			resets = <&rctl GD32_RESET_ADC1>;
 			channels = <16>;
