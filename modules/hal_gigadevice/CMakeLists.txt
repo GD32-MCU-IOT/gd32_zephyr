@@ -80,7 +80,7 @@ if(CONFIG_HAS_GD32_HAL)
   # GD32E51X series HAL public headers require extra definitions
   if(${CONFIG_SOC_SERIES_GD32E51X})
     zephyr_compile_definitions(GD32E51X)
-    if(${CONFIG_SOC_GD32E517})
+    if(CONFIG_SOC_GD32E517 OR CONFIG_SOC_GD32E518)
       zephyr_compile_definitions(GD32E51X_CL)
     endif()
   endif()

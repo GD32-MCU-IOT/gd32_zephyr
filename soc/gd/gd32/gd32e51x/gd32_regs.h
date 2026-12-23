@@ -22,4 +22,7 @@
 #define RCU_CFG0_APB2PSC_POS 11U
 #define RCU_CFG0_APB2PSC_MSK (BIT_MASK(3) << RCU_CFG0_APB2PSC_POS)
 
+/* Device electronic signature: 96-bit unique ID (UM 1.5.2) */
+#define GD32_UID_BASE 0x1FFFF7E8U
+
 #endif /* SOC_ARM_GIGADEVICE_GD32E51X_GD32_REGS_H_ */

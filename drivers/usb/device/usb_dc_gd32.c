@@ -21,6 +21,9 @@
  * level interrupt handler (usbhs_library/driver/Source/drv_usbd_int.c) has
  * been adapted to route USB events to the zephyr_usbd_* callbacks defined at
  * the bottom of this file.
+ *
+ * GD32E51x is also supported: it has a single USBHS core with only the
+ * on-chip full-speed PHY, driven from gd32e51x/usbhs_library.
  */
 
 #include <errno.h>
@@ -59,6 +62,10 @@ LOG_MODULE_REGISTER(usb_dc_gd32);
 #define GD32_USB_IRQ_PRI        DT_IRQ(GD32_USB_NODE, priority)
 #define USB_NUM_BIDIR_ENDPOINTS DT_PROP(GD32_USB_NODE, num_bidir_endpoints)
 
+#if defined(CONFIG_SOC_SERIES_GD32E51X)
+#define GD32_USB_RCU    RCU_USBHS
+#define GD32_USB_USE_HS 0
+#else
 #if (DT_PROP(GD32_USB_NODE, gd_usbhs_index) == 0)
 #define GD32_USB_IDX IDX_USBHS0
 #define GD32_USB_RCU RCU_USBHS0
@@ -74,6 +81,7 @@ LOG_MODULE_REGISTER(usb_dc_gd32);
 #define GD32_USB_SPEED  USB_SPEED_FULL
 #define GD32_USB_USE_HS 0
 #endif
+#endif /* CONFIG_SOC_SERIES_GD32E51X */
 
 #define EP0_MPS 64
 #define EP_MPS  64
@@ -193,6 +201,47 @@ static int pllusb_gd32_rcu_config(uint32_t usb_periph)
 }
 #endif /* GD32_USB_USE_HS */
 
+#if defined(CONFIG_SOC_SERIES_GD32E51X)
+/* PLLUSB dividers below assume the 25 MHz HXTAL of the CL line */
+BUILD_ASSERT(HXTAL_VALUE == 25000000U, "GD32E51x USB clock setup expects a 25 MHz HXTAL");
+
+/* PLLUSB only locks once the USBHS PHY is powered, so call it after usb_core_init() */
+static int pllusb_gd32_rcu_config(uint32_t usb_periph)
+{
+	uint32_t rem;
+
+	ARG_UNUSED(usb_periph);
+
+	/* CK48M = HXTAL / 5 * 96 / 10, kept off the 180 MHz system PLL chain */
+	rcu_pllusbpresel_config(RCU_PLLUSBPRESRC_HXTAL);
+	rcu_pllusbpredv_config(RCU_PLLUSBPREDVSRC_HXTAL_IRC48M, RCU_PLLUSBPREDV_DIV5);
+	rcu_pllusb_config(RCU_PLLUSB_MUL96);
+	rcu_usbdv_config(RCU_USBHSDV_DIV10);
+
+	rcu_osci_on(RCU_PLLUSB_CK);
+	rem = GD32_USB_CLK_READY_TIMEOUT_US / 10U;
+	while (RESET == rcu_flag_get(RCU_FLAG_PLLUSBSTB) && rem) {
+		rem--;
+		k_busy_wait(10);
+	}
+	if (RESET == rcu_flag_get(RCU_FLAG_PLLUSBSTB)) {
+		LOG_ERR("PLLUSB not stable within %u us", GD32_USB_CLK_READY_TIMEOUT_US);
+		return -ETIMEDOUT;
+	}
+
+	rcu_ck48m_clock_config(RCU_CK48MSRC_CKPLLUSB);
+	rcu_usbhssel_config(RCU_USBHSSRC_48M);
+
+	return 0;
+}
+
+static int usb_dc_gd32_clock_enable(void)
+{
+	rcu_periph_clock_enable(GD32_USB_RCU);
+
+	return 0;
+}
+#else
 static int usb_dc_gd32_clock_enable(void)
 {
 	uint32_t rem;
@@ -243,6 +292,7 @@ static int usb_dc_gd32_clock_enable(void)
 
 	return 0;
 }
+#endif /* CONFIG_SOC_SERIES_GD32E51X */
 
 static int usb_dc_gd32_clock_disable(void)
 {
@@ -255,12 +305,16 @@ static int usb_dc_gd32_init(void)
 {
 	unsigned int i;
 	usb_core_driver *udev;
+#if GD32_USB_USE_HS || defined(CONFIG_SOC_SERIES_GD32E51X)
 	int ret;
+#endif
 
 	udev = &usb_dc_state_s.udev;
 
+#if !defined(CONFIG_SOC_SERIES_GD32E51X)
 	/* USBHS0/1 with the on-chip full- or high-speed PHY */
 	usb_para_init(udev, GD32_USB_PERIPH, GD32_USB_SPEED);
+#endif
 
 	/* configure USB capabilities */
 	(void)usb_basic_init(&udev->bp, &udev->regs);
@@ -296,12 +350,12 @@ static int usb_dc_gd32_init(void)
 		k_sem_init(&usb_dc_state_s.in_ep_state[i].write_sem, 1, 1);
 	}
 
-#if GD32_USB_USE_HS
+#if GD32_USB_USE_HS || defined(CONFIG_SOC_SERIES_GD32E51X)
 	ret = pllusb_gd32_rcu_config(GD32_USB_PERIPH);
 	if (ret) {
 		return ret;
 	}
-#endif /* GD32_USB_USE_HS */
+#endif
 
 	IRQ_CONNECT(GD32_USB_IRQN, GD32_USB_IRQ_PRI, usb_dc_gd32_isr, 0, 0);
 	irq_enable(GD32_USB_IRQN);

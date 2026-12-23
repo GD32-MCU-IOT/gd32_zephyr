@@ -7,3 +7,9 @@ tests:
     depends_on: usb_device
     tags: usb
     build_only: true
+  sample.usb.cdc-acm.gd32e518z_eval:
+    platform_allow:
+      - gd32e518z_eval
+    depends_on: usb_device
+    tags: usb
+    build_only: true

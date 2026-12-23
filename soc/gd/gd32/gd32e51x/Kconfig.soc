@@ -14,5 +14,10 @@ config SOC_GD32E517
 	bool
 	select SOC_SERIES_GD32E51X
 
+config SOC_GD32E518
+	bool
+	select SOC_SERIES_GD32E51X
+
 config SOC
 	default "gd32e517" if SOC_GD32E517
+	default "gd32e518" if SOC_GD32E518

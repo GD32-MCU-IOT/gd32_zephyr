@@ -686,6 +686,19 @@
 			#dma-cells = <2>;
 			status = "disabled";
 		};
+
+		usbhs: usb@50000000 {
+			compatible = "gd,gd32-usbhs";
+			reg = <0x50000000 0x40000>;
+			interrupts = <67 0>;
+			interrupt-names = "usbhs";
+			clocks = <&cctl GD32_CLOCK_USBHS>;
+			resets = <&rctl GD32_RESET_USBHS>;
+			num-bidir-endpoints = <6>;
+			ram-size = <5120>;
+			maximum-speed = "full-speed";
+			status = "disabled";
+		};
 	};
 };
 
