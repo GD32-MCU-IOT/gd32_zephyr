@@ -24,7 +24,10 @@
 /* Series with a DTS-configured clock tree describe HCLK on the rcu node */
 #if DT_NODE_HAS_PROP(DT_NODELABEL(rcu), clock_frequency)
 #define CPU_FREQ         DT_PROP(DT_NODELABEL(rcu), clock_frequency)
+/* GD32H7 core runs on CK_SYS, so its rcu clock-frequency is not HCLK */
+#if !defined(CONFIG_SOC_SERIES_GD32H73X_75X)
 #define CPU_FREQ_IS_HCLK 1
+#endif
 #else
 #define CPU_FREQ DT_PROP(DT_PATH(cpus, cpu_0), clock_frequency)
 #endif
@@ -51,31 +54,16 @@ static const uint8_t apb2_exp[8] = {
 #if defined(CONFIG_SOC_SERIES_GD32H73X_75X) || defined(CONFIG_SOC_SERIES_GD32G5X3) || \
 	defined(CONFIG_SOC_SERIES_GD32H77X_78X)
 /** APB3 prescaler exponents */
-static const uint8_t apb3_exp[8] = {0, 0, 0, 0, 1, 2, 3, 4};
+static const uint8_t apb3_exp[8] = {0U, 0U, 0U, 0U, 1U, 2U, 3U, 4U};
 #endif
 #if defined(CONFIG_SOC_SERIES_GD32H73X_75X)
 /** APB4 prescaler exponents */
-static const uint8_t apb4_exp[8] = {0, 0, 0, 0, 1, 2, 3, 4};
+static const uint8_t apb4_exp[8] = {0U, 0U, 0U, 0U, 1U, 2U, 3U, 4U};
 #endif
 
 struct clock_control_gd32_config {
 	uint32_t base;
 };
-
-#if defined(CONFIG_SOC_SERIES_GD32H73X_75X)
-uint32_t rcu_pll_clock_freq_cal(uint32_t pllinputfreq, uint32_t pll_psc, uint32_t pll_n,
-								uint32_t fracn, uint32_t pll_pqr)
-{
-	float freq;
-
-	freq = ((float)pllinputfreq / (float)pll_psc) *
-		   ((float)pll_n + ((float)fracn / (float)0x2000));
-
-	freq = freq / (float)pll_pqr;
-
-	return (uint32_t)freq;
-}
-#endif
 
 #if DT_HAS_COMPAT_STATUS_OKAY(gd_gd32_timer)
 /* timer identifiers */

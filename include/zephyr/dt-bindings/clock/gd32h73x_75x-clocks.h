@@ -173,12 +173,14 @@
 #define GD32_CLOCK_VREF   GD32_CLOCK_CONFIG(APB4EN, 2U) /**< VREF clock */
 #define GD32_CLOCK_LPDTS  GD32_CLOCK_CONFIG(APB4EN, 3U) /**< LPDTS clock */
 #define GD32_CLOCK_PMU    GD32_CLOCK_CONFIG(APB4EN, 4U) /**< PMU clock */
-#define GD32_CLOCK_RTC    GD32_CLOCK_CONFIG(BDCTL, 15U) /**< RTC clock */
 
 /* APB2 additional peripherals */
 #define GD32_CLOCK_CAN0 GD32_CLOCK_CONFIG(ADDAPB2EN, 0U) /**< CAN0 clock */
 #define GD32_CLOCK_CAN1 GD32_CLOCK_CONFIG(ADDAPB2EN, 1U) /**< CAN1 clock */
 #define GD32_CLOCK_CAN2 GD32_CLOCK_CONFIG(ADDAPB2EN, 2U) /**< CAN2 clock */
+
+/* backup domain peripherals */
+#define GD32_CLOCK_RTC GD32_CLOCK_CONFIG(BDCTL, 15U) /**< RTC clock */
 
 /** @} */
 

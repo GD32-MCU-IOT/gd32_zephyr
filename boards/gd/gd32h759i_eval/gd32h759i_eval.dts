@@ -8,6 +8,7 @@
 
 #include <gd/gd32h73x_75x/gd32h759im.dtsi>
 #include "gd32h759i_eval-pinctrl.dtsi"
+#include <zephyr/dt-bindings/input/input-event-codes.h>
 #include <zephyr/dt-bindings/adc/adc.h>
 #include <zephyr/dt-bindings/dma/gd32_dma.h>
 #include <zephyr/dt-bindings/flash_controller/ospi.h>
@@ -31,10 +32,34 @@
 
 		led0: led0 {
 			gpios = <&gpiof 10 GPIO_ACTIVE_HIGH>;
+			label = "LED1";
 		};
 
 		led1: led1 {
 			gpios = <&gpioa 6 GPIO_ACTIVE_HIGH>;
+			label = "LED2";
+		};
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		wakeup_key: wakeup-key {
+			label = "WAKEUP_KEY";
+			gpios = <&gpioa 0 GPIO_ACTIVE_HIGH>;
+			zephyr,code = <INPUT_KEY_WAKEUP>;
+		};
+
+		tamper_key: tamper-key {
+			label = "TAMPER_KEY";
+			gpios = <&gpioc 13 GPIO_ACTIVE_HIGH>;
+			zephyr,code = <INPUT_KEY_0>;
+		};
+
+		user_key: user-key {
+			label = "USER_KEY";
+			gpios = <&gpiof 8 GPIO_ACTIVE_HIGH>;
+			zephyr,code = <INPUT_KEY_1>;
 		};
 	};
 
@@ -62,6 +87,9 @@
 	aliases {
 		led0 = &led0;
 		led1 = &led1;
+		sw0 = &user_key;
+		sw1 = &tamper_key;
+		sw2 = &wakeup_key;
 		watchdog0 = &fwdgt;
 		pwm-led0 = &pwm_led0;
 		pwm-led1 = &pwm_led1;
@@ -74,6 +102,40 @@
 		/* idx 0: ADC0 ch12 (PC2), idx 1: ADC1 ch2 (PF13), idx 2: ADC2 ch5 (PF3) */
 		io-channels = <&adc0 12>, <&adc1 2>, <&adc2 5>;
 	};
+};
+
+/* Disabled: PA8 is shared with TIMER0_CH0 (pwm0) */
+&ckout0 {
+	clocks = <&cctl GD32_CKOUT0SRC_PLL0P>;
+	clock-names = "clksel";
+	prescaler = <GD32_CKOUT0_DIV12>;
+	pinctrl-0 = <&ckout0_default>;
+	pinctrl-names = "default";
+	status = "disabled";
+};
+
+&hxtal {
+	clock-frequency = <DT_FREQ_M(25)>;
+	status = "okay";
+};
+
+&pll0 {
+	pll-psc = <5>;
+	pll-n = <120>;
+	pll-p = <1>;
+	pll-q = <2>;
+	pll-r = <2>;
+	status = "okay";
+};
+
+&rcu {
+	clocks = <&pll0>;
+	clock-frequency = <DT_FREQ_M(600)>;
+	ahb-prescaler = <2>;
+	apb1-prescaler = <2>;
+	apb2-prescaler = <1>;
+	apb3-prescaler = <2>;
+	apb4-prescaler = <2>;
 };
 
 &timer0 {
@@ -309,8 +371,9 @@
 	dma-names = "rx", "tx";
 };
 
+/* Disabled: PA0 (CS) is shared with the WAKEUP key */
 &spi5 {
-	status = "okay";
+	status = "disabled";
 	pinctrl-0 = <&spi5_default>;
 	pinctrl-names = "default";
 	cs-gpios = <&gpioa 0 GPIO_ACTIVE_LOW>;

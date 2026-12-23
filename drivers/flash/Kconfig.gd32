@@ -6,8 +6,8 @@ config SOC_FLASH_GD32
 	bool "GigaDevice GD32 flash driver"
 	default y
 	depends on (GD32_NV_FLASH_V1 || GD32_NV_FLASH_V2 || GD32_NV_FLASH_V3 || \
-		GD32_NV_FLASH_V4 || GD32_NV_FLASH_M53X || GD32_NV_FLASH_F527 || \
-		GD32_NV_FLASH_G5X3 || GD32_NV_FLASH_H77X_78X)
+		GD32_NV_FLASH_M53X || GD32_NV_FLASH_F527 || GD32_NV_FLASH_G5X3 || \
+		GD32_NV_FLASH_H73X_75X || GD32_NV_FLASH_H77X_78X)
 	select FLASH_HAS_DRIVER_ENABLED
 	select FLASH_HAS_PAGE_LAYOUT
 	select FLASH_HAS_EXPLICIT_ERASE
@@ -36,14 +36,6 @@ config GD32_NV_FLASH_V3
 	help
 	  Enable the generic backend for GD32 FMC v3 flash driver.
 
-config GD32_NV_FLASH_V4
-	bool
-	default y
-	depends on DT_HAS_GD_GD32_NV_FLASH_V4_ENABLED
-	select USE_GD32_FMC
-	help
-	  Enable the generic backend for GD32 FMC v4 flash driver.
-
 config GD32_NV_FLASH_M53X
 	bool
 	default y
@@ -68,6 +60,15 @@ config GD32_NV_FLASH_G5X3
 		   DT_HAS_GD_GD32_NV_FLASH_ENABLED
 	help
 	  Enable the backend for GD32 G5x3 FMC flash driver.
+
+config GD32_NV_FLASH_H73X_75X
+	bool
+	default y
+	depends on DT_HAS_GD_GD32H73X_75X_FLASH_CONTROLLER_ENABLED
+	depends on DT_HAS_GD_GD32_NV_FLASH_ENABLED
+	help
+	  Enable the backend for GD32 H73x_75x FMC flash driver.
+
 config GD32_NV_FLASH_H77X_78X
 	bool
 	default y
