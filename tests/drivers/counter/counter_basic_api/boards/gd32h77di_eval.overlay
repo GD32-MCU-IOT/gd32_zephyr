@@ -1,0 +1,35 @@
+/*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+&timer1 {
+	status = "okay";
+	prescaler = <1999>;
+};
+
+&timer2 {
+	status = "okay";
+	prescaler = <1999>;
+};
+
+&timer3 {
+	status = "okay";
+	prescaler = <1999>;
+};
+
+&timer4 {
+	status = "okay";
+	prescaler = <1999>;
+};
+
+&timer5 {
+	status = "okay";
+	prescaler = <1999>;
+};
+
+&timer6 {
+	status = "okay";
+	prescaler = <1999>;
+};
