@@ -37,12 +37,11 @@ config SOC_FLASH_GD32VW55X
 	bool "GigaDevice GD32VW55X flash driver"
 	default y
 	depends on DT_HAS_GD_GD32VW55X_NV_FLASH_ENABLED
-	depends on WIFI_GD32
 	select FLASH_HAS_DRIVER_ENABLED
 	select FLASH_HAS_PAGE_LAYOUT
 	select FLASH_HAS_EXPLICIT_ERASE
 	help
 	  Enable the GigaDevice GD32VW55X flash driver: a thin wrapper around
 	  the vendor SDK raw-flash API (mask-ROM routines), safe while the CPU
-	  executes from the on-chip flash (XIP). The raw-flash API is only
-	  built as part of the GD32 WiFi HAL section, hence the dependency.
+	  executes from the on-chip flash (XIP). The HAL module builds the
+	  raw-flash API whenever this driver is enabled.

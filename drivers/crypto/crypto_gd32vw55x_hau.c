@@ -1,4 +1,6 @@
 /*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
  * SPDX-License-Identifier: Apache-2.0
  *
  * Register-level, polled driver for the GD32VW55X HAU (SHA-224/SHA-256).

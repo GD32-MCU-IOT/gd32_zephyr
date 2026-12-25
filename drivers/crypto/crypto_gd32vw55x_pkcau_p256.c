@@ -1,4 +1,6 @@
 /*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
  * SPDX-License-Identifier: Apache-2.0
  *
  * GD32VW55X PKCAU acceleration for the TF-PSA-Crypto p256-m driver (P-256).

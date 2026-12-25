@@ -1,3 +1,6 @@
+# Copyright (c) 2026 GigaDevice Semiconductor Inc.
+# SPDX-License-Identifier: Apache-2.0
+
 # GD32VW55X HAU configuration
 
 config CRYPTO_GD32VW55X_HAU

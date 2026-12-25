@@ -1,4 +1,6 @@
 /*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
  * SPDX-License-Identifier: Apache-2.0
  *
  * HCI driver for the GD32VW55x on-chip BLE controller. The controller
@@ -377,9 +379,11 @@ static int bt_gd32_open(const struct device *dev, bt_hci_recv_t recv)
 {
 	struct bt_gd32_data *hci = dev->data;
 	ble_init_param_t param = {
+		.p_os_api = &gd32_ble_os_api,
+	};
+	ble_task_param_t task_param = {
 		.ble_task_stack_size = GD32_BT_TASK_STACK_WORDS,
 		.ble_task_priority = GD32_BT_TASK_PRIO,
-		.p_os_api = &gd32_ble_os_api,
 	};
 	ble_status_t ret;
 
@@ -439,6 +443,13 @@ static int bt_gd32_open(const struct device *dev, bt_hci_recv_t recv)
 	/* Must come after ble_sw_init(). */
 	ARRAY_FOR_EACH(gd32_bt_irqs, i) {
 		irq_enable(gd32_bt_irqs[i]);
+	}
+
+	/* Last, as in the vendor ble_init(): the BLE task may preempt us and run immediately. */
+	ret = ble_sw_task_create(&task_param);
+	if (ret != BLE_ERR_NO_ERROR) {
+		LOG_ERR("ble_sw_task_create failed (0x%x)", ret);
+		return -EIO;
 	}
 
 	/* No HCI_Reset here: the Zephyr host sends it itself from bt_enable(). */

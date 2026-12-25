@@ -1,5 +1,6 @@
 # GD32VW55x SOC configuration options
 
+# Copyright (c) 2026 GigaDevice Semiconductor Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 config SOC_SERIES_GD32VW55X

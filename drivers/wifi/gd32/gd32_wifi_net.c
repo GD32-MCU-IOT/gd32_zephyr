@@ -1,4 +1,6 @@
 /*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
  * SPDX-License-Identifier: Apache-2.0
  *
  * Implements the VENDOR side of MSDK/macsw/import/lwip_import.h for Zephyr,

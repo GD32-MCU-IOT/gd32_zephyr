@@ -1,3 +1,4 @@
+# Copyright (c) 2026 GigaDevice Semiconductor Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 if SOC_SERIES_GD32VW55X
@@ -5,14 +6,22 @@ if SOC_SERIES_GD32VW55X
 rsource "Kconfig.defconfig.gd32*"
 
 # Enable FLASH_LOAD_OFFSET support so boards can link the image at their
-# zephyr,code-partition (CONFIG_USE_DT_CODE_PARTITION), e.g. after a vendor MBL.
+# zephyr,code-partition (CONFIG_USE_DT_CODE_PARTITION), e.g. behind MCUboot.
 config HAS_FLASH_LOAD_OFFSET
 	default y
+
+# Room for the vendor image header (RE_VTOR_ALIGNMENT); the ROM enters at +0x200.
+config ROM_START_OFFSET
+	default 0x200 if GD32VW55X_ROM_BOOT
 
 # mbedTLS allocates from the SoC heap (gd32_heap.c), so keep key
 # material dynamic instead of ~38 KB of static slot buffers.
 config MBEDTLS_PSA_STATIC_KEY_SLOTS
 	default n
+
+# gd32_rtos_shim.c (built for the flash driver's raw-flash API too) uses it.
+config THREAD_CUSTOM_DATA
+	default y if SOC_FLASH_GD32VW55X
 
 if GD32VW55X_WIRELESS_COMMON
 
