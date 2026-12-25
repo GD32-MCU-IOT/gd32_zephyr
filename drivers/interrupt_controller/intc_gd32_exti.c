@@ -127,6 +127,15 @@ static const uint8_t line2irq[NUM_EXTI_LINES] = {
 	EXTI_NOTSUP,
 	EXTI_NOTSUP,
 #endif /* CONFIG_SOC_SERIES_GD32E23X */
+#if defined(CONFIG_SOC_SERIES_GD32E53X)
+	/* EXTI lines 19 through 24 are not supported by this driver. */
+	EXTI_NOTSUP,
+	EXTI_NOTSUP,
+	EXTI_NOTSUP,
+	EXTI_NOTSUP,
+	EXTI_NOTSUP,
+	EXTI_NOTSUP,
+#endif
 };
 
 __unused static void gd32_exti_isr(const void *isr_data)

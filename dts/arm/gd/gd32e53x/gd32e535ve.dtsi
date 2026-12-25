@@ -1,0 +1,25 @@
+/*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+#include <mem.h>
+#include <freq.h>
+#include <gd/gd32e53x/gd32e53x.dtsi>
+
+&cpu0 {
+	clock-frequency = <DT_FREQ_K(252000)>;
+};
+
+&flash0 {
+	reg = <0x08000000 DT_SIZE_K(512)>;
+};
+
+&sram0 {
+	reg = <0x20000000 DT_SIZE_K(128)>;
+};
+
+&sram1 {
+	reg = <0x20020000 DT_SIZE_K(64)>;
+};
