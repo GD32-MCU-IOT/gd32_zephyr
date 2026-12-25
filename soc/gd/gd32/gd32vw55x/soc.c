@@ -1,4 +1,6 @@
 /*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -26,4 +28,11 @@ void soc_early_init_hook(void)
 #endif
 
 	irq_unlock(key);
+}
+
+void sys_arch_reboot(int type)
+{
+	ARG_UNUSED(type);
+
+	SysTimer_SoftwareReset();
 }

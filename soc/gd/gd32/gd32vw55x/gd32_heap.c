@@ -1,4 +1,6 @@
 /*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
  * SPDX-License-Identifier: Apache-2.0
  *
  * GD32VW55x system heap, built for every application on this SoC.
@@ -227,7 +229,7 @@ static void gd32_heap_stats_add(struct k_heap *heap, size_t *t, size_t *f, size_
 #endif
 
 /* Aggregated over main + extra heaps; -1 without CONFIG_SYS_HEAP_RUNTIME_STATS. */
-int gd32_heap_stats(size_t *total, size_t *free, size_t *min_free)
+int gd32_heap_stats(size_t *total, size_t *free_sz, size_t *min_free)
 {
 #ifdef CONFIG_SYS_HEAP_RUNTIME_STATS
 	size_t t = 0, f = 0, m = 0;
@@ -242,12 +244,12 @@ int gd32_heap_stats(size_t *total, size_t *free, size_t *min_free)
 		return -1;
 	}
 	*total = t;
-	*free = f;
+	*free_sz = f;
 	*min_free = m;
 	return 0;
 #else
 	ARG_UNUSED(total);
-	ARG_UNUSED(free);
+	ARG_UNUSED(free_sz);
 	ARG_UNUSED(min_free);
 	return -1;
 #endif

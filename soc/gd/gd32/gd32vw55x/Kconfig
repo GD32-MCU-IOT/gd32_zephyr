@@ -1,5 +1,6 @@
 # GD32VW55x SOC implementation
 
+# Copyright (c) 2026 GigaDevice Semiconductor Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 config SOC_SERIES_GD32VW55X
@@ -37,6 +38,8 @@ config GD32VW55X_WIRELESS_COMMON
 	select DYNAMIC_THREAD
 	select DYNAMIC_THREAD_ALLOC
 	select NET_SOCKETS if GD32VW55X_WIRELESS_COMMON_NEEDS_SOCKETS
+	select MINIMAL_LIBC_RAND if MINIMAL_LIBC
+	select MINIMAL_LIBC_NON_REENTRANT_FUNCTIONS if MINIMAL_LIBC
 	help
 	  Shared Zephyr-side sys_*/dbg_* abstraction (gd32_rtos_shim.c,
 	  gd32_dbg_shim.c) consumed by both the prebuilt WiFi
@@ -63,3 +66,46 @@ config GD32VW55X_WIRELESS_TASK_BASE_PRIO
 	  priority), so the vendor priority is remapped as
 	  (GD32VW55X_WIRELESS_TASK_BASE_PRIO - vendor_priority) and clamped to
 	  a valid Zephyr priority.
+
+config GD32VW55X_ROM_BOOT
+	bool "Image is started by ROM secure boot from the MBL slot"
+	depends on USE_DT_CODE_PARTITION
+	default y if MCUBOOT
+	help
+	  For a first-stage bootloader such as MCUboot. zephyr,code-partition
+	  must sit at RE_MBL_OFFSET of the HAL config/config_gdm32.h and end
+	  before RE_SYS_STATUS_OFFSET. zephyr.bin is signed with the vendor
+	  imgtool as the MBL image and merged with the ROM sys_setting into
+	  zephyr.sys.bin, which west flash programs at the flash base.
+
+if GD32VW55X_ROM_BOOT
+
+choice GD32VW55X_MBL_SIGN_ALGO
+	prompt "Image signature algorithm"
+	default GD32VW55X_MBL_SIGN_ECDSA256
+
+config GD32VW55X_MBL_SIGN_ECDSA256
+	bool "ECDSA P-256"
+
+config GD32VW55X_MBL_SIGN_ED25519
+	bool "Ed25519"
+
+endchoice
+
+config GD32VW55X_MBL_SIGN_CERT
+	bool "Sign with the MBL key and attach the ROT-signed MBL certificate"
+	default y
+	help
+	  Matches the vendor SDK default (image_afterbuild "CERT"): the image
+	  is signed with mbl-key.pem and carries mbl-cert.pem, itself signed
+	  with rot-key.pem. If disabled the image is signed with rot-key.pem.
+
+config GD32VW55X_MBL_SIGN_KEY_DIR
+	string "Directory with rot-key.pem / mbl-key.pem / mbl-cert.pem"
+	help
+	  Empty selects the vendor TEST keys in the HAL
+	  (scripts/certs/ecdsa256 or ed25519). Never ship with those. A key
+	  passphrase is read from the GD32_MBL_SIGN_PASSWORD environment
+	  variable at build time.
+
+endif # GD32VW55X_ROM_BOOT

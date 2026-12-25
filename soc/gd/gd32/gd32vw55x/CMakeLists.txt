@@ -50,8 +50,10 @@ zephyr_sources(soc.c)
 zephyr_sources(soc_irq.S)
 zephyr_sources(gd32_heap.c)
 
-if(CONFIG_GD32VW55X_WIRELESS_COMMON)
-  zephyr_sources(gd32_rtos_shim.c gd32_dbg_shim.c)
+# sys_* OS abstraction for vendor code: the WiFi/BLE blobs and the HAL
+# raw-flash API (sys_enter/exit_critical) behind the flash driver.
+if(CONFIG_GD32VW55X_WIRELESS_COMMON OR CONFIG_SOC_FLASH_GD32VW55X)
+  zephyr_sources(gd32_rtos_shim.c)
 
   # Shared by drivers/wifi/gd32 (rtos_import.h) and
   # drivers/bluetooth/hci/hci_gd32.c (ble_os_api_t); each driver's own
@@ -63,8 +65,62 @@ if(CONFIG_GD32VW55X_WIRELESS_COMMON)
   )
 endif()
 
+if(CONFIG_GD32VW55X_WIRELESS_COMMON)
+  zephyr_sources(gd32_dbg_shim.c)
+endif()
+
 zephyr_include_directories(.)
 
-zephyr_linker_sources(ROM_START SORT_KEY 0x0 init.ld)
+# Entry must be first after the header gap: after rom_start_offset.ld ("0x0"),
+# before the RISC-V vector table ("0x0vectors").
+zephyr_linker_sources(ROM_START SORT_KEY 0x0init init.ld)
+
+if(CONFIG_GD32VW55X_ROM_BOOT)
+  # config_gdm32.h is the layout used by ROM/imgtool; DT must agree with it.
+  set(gd32_cfg_h ${ZEPHYR_HAL_GIGADEVICE_MODULE_DIR}/gd32vw55x/config/config_gdm32.h)
+  file(STRINGS ${gd32_cfg_h} gd32_cfg_lines REGEX "^#define[ \t]+RE_[A-Z0-9_]+[ \t]+0x")
+  foreach(line ${gd32_cfg_lines})
+    if(line MATCHES "^#define[ \t]+(RE_[A-Z0-9_]+)[ \t]+(0x[0-9A-Fa-f]+)")
+      math(EXPR gd32_${CMAKE_MATCH_1} "${CMAKE_MATCH_2}")
+    endif()
+  endforeach()
+
+  function(gd32_cfg_expect what actual expected)
+    math(EXPR actual "${actual}")
+    if(NOT actual EQUAL expected)
+      math(EXPR actual "${actual}" OUTPUT_FORMAT HEXADECIMAL)
+      math(EXPR expected "${expected}" OUTPUT_FORMAT HEXADECIMAL)
+      message(FATAL_ERROR "GD32VW55X_ROM_BOOT: ${what} is ${actual} but ${gd32_cfg_h} "
+                          "requires ${expected}")
+    endif()
+  endfunction()
+
+  if(gd32_RE_MBL_OFFSET EQUAL 0)
+    message(FATAL_ERROR "GD32VW55X_ROM_BOOT: RE_MBL_OFFSET is 0x0 in ${gd32_cfg_h}; "
+                        "ROM secure boot needs the MBL slot after sys_setting")
+  endif()
+  gd32_cfg_expect("CONFIG_FLASH_LOAD_OFFSET (zephyr,code-partition)"
+                  ${CONFIG_FLASH_LOAD_OFFSET} ${gd32_RE_MBL_OFFSET})
+  gd32_cfg_expect("CONFIG_ROM_START_OFFSET" ${CONFIG_ROM_START_OFFSET} ${gd32_RE_VTOR_ALIGNMENT})
+  math(EXPR gd32_mbl_max "${gd32_RE_SYS_STATUS_OFFSET} - ${gd32_RE_MBL_OFFSET}")
+  math(EXPR gd32_load_size "${CONFIG_FLASH_LOAD_SIZE}")
+  if(gd32_load_size EQUAL 0 OR gd32_load_size GREATER gd32_mbl_max)
+    message(FATAL_ERROR "GD32VW55X_ROM_BOOT: zephyr,code-partition must not reach "
+                        "RE_SYS_STATUS_OFFSET (max size ${gd32_mbl_max})")
+  endif()
+
+  dt_nodelabel(node NODELABEL sys_status_partition)
+  if(DEFINED node)
+    dt_reg_addr(addr PATH ${node})
+    math(EXPR addr "${addr}")
+    if(addr GREATER_EQUAL gd32_RE_FLASH_BASE)
+      math(EXPR addr "${addr} - ${gd32_RE_FLASH_BASE}")
+    endif()
+    gd32_cfg_expect("sys_status_partition offset" ${addr} ${gd32_RE_SYS_STATUS_OFFSET})
+  endif()
+
+  set_target_properties(zephyr_property_target PROPERTIES
+    SIGNING_SCRIPT ${CMAKE_CURRENT_LIST_DIR}/gd32_mbl_sign.cmake)
+endif()
 
 set(SOC_LINKER_SCRIPT ${ZEPHYR_BASE}/include/zephyr/arch/riscv/common/linker.ld CACHE INTERNAL "")

@@ -1,4 +1,6 @@
 /*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -106,6 +108,8 @@
 			flash0: flash@8000000 {
 				compatible = "gd,gd32vw55x-nv-flash";
 				reg = <0x08000000 DT_SIZE_M(4)>;
+				erase-block-size = <4096>;
+				write-block-size = <4>;
 			};
 		};
 

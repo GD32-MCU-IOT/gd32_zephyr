@@ -18,10 +18,20 @@ if(EXISTS "${GD32_OPENOCD}")
   set(OPENOCD "${GD32_OPENOCD}" CACHE FILEPATH "openocd executable" FORCE)
 endif()
 
+if(CONFIG_GD32VW55X_ROM_BOOT)
+  # zephyr.sys.bin starts with the ROM sys_setting at the flash base.
+  set(GD32_FLASH_ADDRESS ${CONFIG_FLASH_BASE_ADDRESS})
+elseif(DEFINED CONFIG_FLASH_LOAD_OFFSET)
+  math(EXPR GD32_FLASH_ADDRESS "${CONFIG_FLASH_BASE_ADDRESS} + ${CONFIG_FLASH_LOAD_OFFSET}"
+       OUTPUT_FORMAT HEXADECIMAL)
+else()
+  set(GD32_FLASH_ADDRESS ${CONFIG_FLASH_BASE_ADDRESS})
+endif()
+
 board_runner_args(openocd
   "--config=${GD32_OPENOCD_DIR}/openocd_gdlink.cfg"
   "--file-type=bin"
-  "--flash-address=0x08000000"
+  "--flash-address=${GD32_FLASH_ADDRESS}"
 )
 
 include(${ZEPHYR_BASE}/boards/common/openocd.board.cmake)
