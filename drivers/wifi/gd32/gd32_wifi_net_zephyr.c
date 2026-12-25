@@ -1,4 +1,6 @@
 /*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
  * SPDX-License-Identifier: Apache-2.0
  *
  * Zephyr-side network bridge for the GD32VW55x WiFi driver.
@@ -237,7 +239,7 @@ int *__errno(void)
 /* =============================================================================
  * Vendor net_if / DHCP / DNS shims
  * -----------------------------------------------------------------------------
- * The vendor SDK implements these in lwip/lwip-2.2.0/port/*.c on top of lwIP.
+ * The vendor SDK implements these in lwip/lwip/port/*.c on top of lwIP.
  * Per the port plan we do NOT compile that directory; the data path already
  * goes through Zephyr (net_recv_data / net_l2_send), so the remaining
  * control-plane functions are reimplemented here against Zephyr APIs:

@@ -1,3 +1,4 @@
+# Copyright (c) 2026 GigaDevice Semiconductor Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 # NOTE on libc choice: the Nuclei prebuilt newlib is single-threaded (no
@@ -25,8 +26,6 @@ CONFIG_HEAP_MEM_POOL_IGNORE_MIN=y
 # The vendor Zephyr wrapper maps OS_TASK_PRIORITY() onto Zephyr numeric
 # priorities 0..31 (smaller = higher). Keep the full range available.
 CONFIG_NUM_PREEMPT_PRIORITIES=32
-# Image is linked at slot0_partition (0x08000000, no MBL).
-CONFIG_USE_DT_CODE_PARTITION=y
 
 # --- Persistent storage (product requirement: Matter needs settings) ---
 # NVS + settings on the storage_partition (0x3ca000, 196 KiB) via the

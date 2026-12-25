@@ -1,4 +1,6 @@
 /*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
  * SPDX-License-Identifier: Apache-2.0
  *
  * Zephyr implementation of the `sys_*` OS-abstraction contract shared by the
@@ -64,7 +66,6 @@ static bool gd32_wifi_tasks_start_immediately;
 
 static unsigned int critical_key;
 static int critical_nesting;
-static struct k_spinlock critical_lock;
 
 void *sys_malloc(size_t size)
 {
@@ -305,19 +306,19 @@ uint16_t sys_heap_block_size(void)
 
 int32_t sys_free_heap_size(void)
 {
-	size_t total, free, min_free;
+	size_t total, free_sz, min_free;
 
-	if (gd32_heap_stats(&total, &free, &min_free) == 0) {
-		return (int32_t)free;
+	if (gd32_heap_stats(&total, &free_sz, &min_free) == 0) {
+		return (int32_t)free_sz;
 	}
 	return -1;
 }
 
 int32_t sys_min_free_heap_size(void)
 {
-	size_t total, free, min_free;
+	size_t total, free_sz, min_free;
 
-	if (gd32_heap_stats(&total, &free, &min_free) == 0) {
+	if (gd32_heap_stats(&total, &free_sz, &min_free) == 0) {
 		return (int32_t)min_free;
 	}
 	return -1;
@@ -325,11 +326,11 @@ int32_t sys_min_free_heap_size(void)
 
 void sys_heap_info(int *total_size, int *free_size, int *min_free_size)
 {
-	size_t total, free, min_free;
+	size_t total, free_sz, min_free;
 
-	if (gd32_heap_stats(&total, &free, &min_free) == 0) {
+	if (gd32_heap_stats(&total, &free_sz, &min_free) == 0) {
 		*total_size = (int)total;
-		*free_size = (int)free;
+		*free_size = (int)free_sz;
 		*min_free_size = (int)min_free;
 	} else {
 		*total_size = 0;
@@ -614,26 +615,23 @@ uint32_t sys_in_critical(void)
 	return critical_nesting > 0;
 }
 
+/* Single core: irq_lock() alone is the lock. Interrupts stay off from the
+ * outermost enter to the matching exit; callers must not block inside.
+ */
 void sys_enter_critical(void)
 {
-	k_spinlock_key_t key = k_spin_lock(&critical_lock);
+	unsigned int key = irq_lock();
 
-	if (critical_nesting == 0) {
-		critical_key = irq_lock();
+	if (critical_nesting++ == 0) {
+		critical_key = key;
 	}
-	critical_nesting++;
-	k_spin_unlock(&critical_lock, key);
 }
 
 void sys_exit_critical(void)
 {
-	k_spinlock_key_t key = k_spin_lock(&critical_lock);
-
-	if (--critical_nesting <= 0) {
-		critical_nesting = 0;
+	if (critical_nesting > 0 && --critical_nesting == 0) {
 		irq_unlock(critical_key);
 	}
-	k_spin_unlock(&critical_lock, key);
 }
 
 /* ---------------------------------------------------------------------------
@@ -695,25 +693,6 @@ int32_t sys_queue_fetch(_queue *queue, void *msg, uint32_t timeout_ms, uint8_t i
 	}
 
 	return (k_msgq_get(q, msg, t) == 0) ? OS_OK : OS_TIMEOUT;
-}
-
-/* rand()/srand() for libwifi.a (rc.c rate control). The minimal libc only
- * compiles its rand.c when CONFIG_MINIMAL_LIBC_NON_REENTRANT_FUNCTIONS=y, and
- * even then the archive member can be missed because the vendor libraries are
- * scanned after libc on the link line. Provide a self-contained LCG here; the
- * libc copy stays in its archive unused. Same algorithm as the minimal libc.
- */
-static unsigned int gd32_rand_seed = 1;
-
-void srand(unsigned int s)
-{
-	gd32_rand_seed = s;
-}
-
-int rand(void)
-{
-	gd32_rand_seed = (1103515245U * gd32_rand_seed + 12345U) & 0x7fffffffU;
-	return (int)gd32_rand_seed;
 }
 
 uint8_t sys_ps_get(void)

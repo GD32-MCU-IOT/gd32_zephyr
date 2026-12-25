@@ -1,0 +1,16 @@
+/*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* SMP over UART1 (PA4 TX / PA5 RX); console/log stays on UART2. */
+/ {
+	chosen {
+		zephyr,uart-mcumgr = &uart1;
+	};
+};
+
+&uart1 {
+	status = "okay";
+};
