@@ -121,7 +121,7 @@ typedef uint32_t pinctrl_soc_pin_t;
 /** Maximum speed */
 #define GD32_OSPEED_MAX   3U
 #elif defined(CONFIG_SOC_SERIES_GD32F527) || defined(CONFIG_SOC_SERIES_GD32F50X) || \
-	defined(CONFIG_SOC_SERIES_GD32W51X_F5HC)
+	defined(CONFIG_SOC_SERIES_GD32W51X_F5HC) || defined(CONFIG_SOC_SERIES_GD32E53X)
 /** Maximum 10MHz */
 #define GD32_OSPEED_10MHZ 1U
 /** Maximum 50MHz */
