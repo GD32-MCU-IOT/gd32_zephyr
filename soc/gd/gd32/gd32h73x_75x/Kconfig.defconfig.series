@@ -10,8 +10,11 @@ config ROM_START_OFFSET
 	default 0x400 if BOOTLOADER_MCUBOOT
 	default 0x0   if !BOOTLOADER_MCUBOOT
 
-config CACHE_MANAGEMENT
+configdefault CACHE_MANAGEMENT
 	default y if CPU_CORTEX_M7
+
+configdefault SYS_CLOCK_HW_CYCLES_PER_SEC
+	default $(dt_nodelabel_int_prop,rcu,clock-frequency)
 
 config CAN_GD32_CAN_V2_FD
 	default y
