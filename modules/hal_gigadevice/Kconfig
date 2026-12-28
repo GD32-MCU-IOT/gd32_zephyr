@@ -235,6 +235,11 @@ config USE_GD32_OSPI
 	help
 	  Enable GD32 Octal-SPI (OSPI) HAL module driver
 
+config USE_GD32_QSPI
+	bool
+	help
+	  Enable GD32 Quad-SPI (QSPI) HAL module driver
+
 config USE_GD32_PKCAU
 	bool
 	help

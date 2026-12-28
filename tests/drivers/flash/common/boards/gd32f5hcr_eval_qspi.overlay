@@ -1,0 +1,29 @@
+/*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* QSPI shares PA10/PB3/PB4 with SPI0, so SPI0 and its NOR flash are removed. */
+&spi0 {
+	status = "disabled";
+};
+
+/delete-node/ &nor_flash;
+
+&qspi {
+	status = "okay";
+
+	nor_flash: gd25q16@0 {
+		compatible = "gd,gd32-qspi-nor";
+		reg = <0>;
+		size = <DT_SIZE_M(16)>;
+		qspi-max-frequency = <DT_FREQ_M(25)>;
+		spi-bus-width = <4>;
+		readoc = "READ_1_4_4";
+		writeoc = "PP_1_1_4";
+		quad-enable-requirements = "S2B1v1";
+		jedec-id = [c8 40 15];
+		status = "okay";
+	};
+};

@@ -1,0 +1,48 @@
+# Copyright (c) 2026 GigaDevice Semiconductor Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+description: |
+  GD32 QSPI controller
+
+  The first reg entry is the register block, the second one is the
+  memory-mapped flash window.
+
+  An optional single DMA channel named "tx-rx" can be given; its
+  direction is reprogrammed for every transfer.
+
+compatible: "gd,gd32-qspi"
+
+include: [base.yaml, pinctrl-device.yaml]
+
+bus: qspi
+
+properties:
+  reg:
+    required: true
+
+  interrupts:
+    required: true
+
+  clocks:
+    required: true
+
+  resets:
+    type: phandle-array
+    required: true
+
+  pinctrl-0:
+    required: true
+
+  pinctrl-names:
+    required: true
+
+  dmas:
+    type: phandle-array
+    description: |
+      Optional DMA channel used for the QSPI data phase, e.g.
+      dmas = <&dma1 0 5 GD32_DMA_PRIORITY_HIGH 0>;
+
+  dma-names:
+    type: string-array
+    description: |
+      Must be "tx-rx" when dmas is present.
