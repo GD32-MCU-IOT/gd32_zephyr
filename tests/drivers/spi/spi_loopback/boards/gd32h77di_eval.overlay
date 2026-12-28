@@ -1,0 +1,28 @@
+/*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ *
+ * Loopback wiring: short PC11 (SPI2_MISO) and PC12 (SPI2_MOSI).
+ */
+
+/ {
+	zephyr,user {
+		mosi-gpios = <&gpioc 12 GPIO_ACTIVE_HIGH>;
+		miso-gpios = <&gpioc 11 GPIO_ACTIVE_HIGH>;
+	};
+};
+
+&spi2 {
+	slow@0 {
+		compatible = "test-spi-loopback-slow";
+		reg = <0>;
+		spi-max-frequency = <2000000>;
+	};
+
+	fast@0 {
+		compatible = "test-spi-loopback-fast";
+		reg = <0>;
+		spi-max-frequency = <16000000>;
+	};
+};
