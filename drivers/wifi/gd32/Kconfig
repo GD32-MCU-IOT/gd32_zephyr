@@ -1,5 +1,6 @@
 # GD32VW55x WiFi driver configuration options
 
+# Copyright (c) 2026 GigaDevice Semiconductor Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 menuconfig WIFI_GD32
@@ -12,7 +13,6 @@ menuconfig WIFI_GD32
 	select NET_L2_ETHERNET
 	select NET_L2_WIFI_MGMT
 	select NET_SOCKETS
-	select POSIX_SYSTEM_INTERFACES
 	select GD32VW55X_WIRELESS_COMMON
 	select GD32VW55X_WIRELESS_COMMON_NEEDS_SOCKETS
 	help

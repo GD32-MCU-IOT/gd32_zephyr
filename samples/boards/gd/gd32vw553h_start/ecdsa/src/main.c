@@ -1,4 +1,6 @@
 /*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
  * SPDX-License-Identifier: Apache-2.0
  *
  * ECDSA P-256 sign/verify on the GD32VW55X PKCAU through the PSA Crypto API.

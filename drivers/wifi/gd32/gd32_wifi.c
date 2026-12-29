@@ -1,4 +1,6 @@
 /*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
  * SPDX-License-Identifier: Apache-2.0
  *
  * GD32VW55x WiFi driver: bridges Zephyr's net_if / wifi_mgmt to the vendor

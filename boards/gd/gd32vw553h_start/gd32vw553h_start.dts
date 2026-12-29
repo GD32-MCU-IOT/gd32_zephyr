@@ -1,4 +1,6 @@
 /*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -14,6 +16,7 @@
 	chosen {
 		zephyr,sram = &sram0;
 		zephyr,flash = &flash0;
+		zephyr,flash-controller = &flash0;
 		zephyr,code-partition = &slot0_partition;
 		zephyr,console = &uart2;
 		zephyr,shell-uart = &uart2;
@@ -140,20 +143,36 @@
 };
 
 &flash0 {
-	/* No MBL: image-0 starts at flash base; the rest mirrors vendor config_gdm32.h */
+	/*
+	 * MCUboot in the MBL slot of ROM secure boot (config_gdm32.h RE_MBL_OFFSET,
+	 * RE_SYS_STATUS_OFFSET). 0x0-0x1000 holds the ROM sys_setting.
+	 */
 	partitions {
 		compatible = "fixed-partitions";
 		#address-cells = <1>;
 		#size-cells = <1>;
 
-		slot0_partition: partition@0 {
-			label = "image-0";
-			reg = <0x0 0x1ea000>;
+		boot_partition: partition@1000 {
+			label = "mcuboot";
+			reg = <0x1000 0x1f000>;
 		};
 
-		slot1_partition: partition@1ea000 {
+		/* Written by the boot ROM */
+		sys_status_partition: partition@20000 {
+			label = "sys-status";
+			reg = <0x20000 0x2000>;
+			read-only;
+		};
+
+		slot0_partition: partition@22000 {
+			label = "image-0";
+			reg = <0x22000 0x1d3000>;
+		};
+
+		/* One sector larger than slot0 for swap-using-offset; 0x3c9000 unused */
+		slot1_partition: partition@1f5000 {
 			label = "image-1";
-			reg = <0x1ea000 0x1e0000>;
+			reg = <0x1f5000 0x1d4000>;
 		};
 
 		storage_partition: partition@3ca000 {

@@ -131,12 +131,7 @@ static int flash_gd32vw55x_init(const struct device *dev)
 {
 	ARG_UNUSED(dev);
 
-	/*
-	 * Nothing to do: p_rom_api (used by the raw-flash API) is statically
-	 * initialised to ROM_API_ARRAY_BASE by the vendor SDK, and the
-	 * raw-flash erase-callback list is only touched when the SDK is built
-	 * with CFG_BLE_SUPPORT (it is not in this tree).
-	 */
+	/* p_rom_api and the BT erase-callback list are statically initialised. */
 	return 0;
 }
 
