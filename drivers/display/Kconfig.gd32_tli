@@ -7,6 +7,7 @@ menuconfig GD32_TLI
 	depends on DT_HAS_GD_GD32_TLI_ENABLED
 	select USE_GD32_RCU
 	select USE_GD32_TLI
+	select CACHE_MANAGEMENT if CPU_HAS_DCACHE
 	help
 	  Enable driver for GD32 TLI (TFT-LCD Interface) display controller.
 	  This driver supports multiple pixel formats and provides framebuffer
