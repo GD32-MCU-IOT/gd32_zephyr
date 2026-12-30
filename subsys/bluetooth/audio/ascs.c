@@ -3,7 +3,7 @@
  */
 /*
  * Copyright (c) 2020 Intel Corporation
- * Copyright (c) 2022-2025 Nordic Semiconductor ASA
+ * Copyright (c) 2022-2026 Nordic Semiconductor ASA
  * Copyright (c) 2024 Demant A/S
  *
  * SPDX-License-Identifier: Apache-2.0
@@ -16,12 +16,16 @@
 #include <sys/types.h>
 
 #include <zephyr/autoconf.h>
+#include <zephyr/bluetooth/addr.h>
+#include <zephyr/bluetooth/assigned_numbers.h>
 #include <zephyr/bluetooth/att.h>
+#include <zephyr/bluetooth/audio/ascs.h>
 #include <zephyr/bluetooth/audio/audio.h>
 #include <zephyr/bluetooth/audio/bap.h>
 #include <zephyr/bluetooth/audio/pacs.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/data.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/hci_types.h>
 #include <zephyr/bluetooth/iso.h>
@@ -37,8 +41,8 @@
 
 LOG_MODULE_REGISTER(bt_ascs, CONFIG_BT_ASCS_LOG_LEVEL);
 
-#include "common/bt_str.h"
 #include "common/assert.h"
+#include "common/bt_str.h"
 
 #include "../host/att_internal.h"
 
@@ -48,8 +52,8 @@ LOG_MODULE_REGISTER(bt_ascs, CONFIG_BT_ASCS_LOG_LEVEL);
 #include "bap_iso.h"
 #include "bap_stream.h"
 #include "bap_unicast_server.h"
-#include "pacs_internal.h"
 #include "cap_internal.h"
+#include "pacs_internal.h"
 
 #define ASE_BUF_SEM_TIMEOUT K_MSEC(CONFIG_BT_ASCS_ASE_BUF_TIMEOUT)
 
@@ -63,8 +67,6 @@ BUILD_ASSERT(CONFIG_BT_ASCS_MAX_ACTIVE_ASES <= MAX(MAX_ASES_SESSIONS,
 						   CONFIG_BT_ISO_MAX_CHAN),
 	     "Max active ASEs are set to more than actual number of ASEs or ISOs");
 
-#if defined(CONFIG_BT_BAP_UNICAST_SERVER)
-
 #define ASE_ID(_ase) ase->ep.id
 #define ASE_DIR(_id) \
 	(_id > CONFIG_BT_ASCS_MAX_ASE_SNK_COUNT ? BT_AUDIO_DIR_SOURCE : BT_AUDIO_DIR_SINK)
@@ -73,14 +75,34 @@ BUILD_ASSERT(CONFIG_BT_ASCS_MAX_ACTIVE_ASES <= MAX(MAX_ASES_SESSIONS,
 #define ASE_COUNT (CONFIG_BT_ASCS_MAX_ASE_SNK_COUNT + CONFIG_BT_ASCS_MAX_ASE_SRC_COUNT)
 #define BT_BAP_ASCS_RSP_NULL ((struct bt_bap_ascs_rsp[]) { BT_BAP_ASCS_RSP(0, 0) })
 
+#define CP_RSP_BUF_SIZE                                                                            \
+	(sizeof(struct bt_ascs_cp_rsp) + (ASE_COUNT * sizeof(struct bt_ascs_cp_ase_rsp)))
+
+/* Ensure that the cp_rsp_buf can fit in any notification
+ * (sizeof buffer - header for notification)
+ */
+BUILD_ASSERT(BT_ATT_BUF_SIZE - NTF_HEADER_SIZE >= CP_RSP_BUF_SIZE,
+	     "BT_ATT_BUF_SIZE not large enough to hold responses for all ASEs");
+
 struct bt_ascs_ase {
 	struct bt_conn *conn;
 	struct bt_bap_ep ep;
 	const struct bt_gatt_attr *attr;
 	struct k_work_delayable disconnect_work;
-	struct k_work_delayable state_transition_work;
 	enum bt_bap_ep_state state_pending;
 	bool unexpected_iso_link_loss;
+	bool has_pending_state;
+	bool force_releasing;
+};
+
+struct ascs_client {
+	struct bt_conn *conn;
+	struct k_work_delayable notify_work;
+
+	uint8_t _cp_rsp_data[CP_RSP_BUF_SIZE];
+	struct net_buf_simple cp_rsp_buf;
+	bool rsp_building;
+	bool rsp_pending;
 };
 
 struct bt_ascs {
@@ -88,6 +110,8 @@ struct bt_ascs {
 	bool registered;
 
 	struct bt_ascs_ase ase_pool[CONFIG_BT_ASCS_MAX_ACTIVE_ASES];
+
+	struct ascs_client clients[CONFIG_BT_MAX_PAIRED];
 } ascs;
 
 /* Minimum state size when in the codec configured state */
@@ -118,12 +142,12 @@ BUILD_ASSERT(
  */
 BUILD_ASSERT(CONFIG_BT_ATT_PREPARE_COUNT > 0, "CONFIG_BT_ATT_PREPARE_COUNT shall be at least 1");
 
-static const struct bt_bap_unicast_server_cb *unicast_server_cb;
+static const struct bt_ascs_cb *ascs_cb;
 
 static K_SEM_DEFINE(ase_buf_sem, 1, 1);
 NET_BUF_SIMPLE_DEFINE_STATIC(ase_buf, ASE_BUF_SIZE);
 
-static int control_point_notify(struct bt_conn *conn, const void *data, uint16_t len);
+static int control_point_notify(struct ascs_client *client);
 static int ascs_ep_get_status(struct bt_bap_ep *ep, struct net_buf_simple *buf);
 
 static void ascs_app_rsp_warn_valid(const struct bt_bap_ascs_rsp *rsp)
@@ -187,18 +211,18 @@ static void ase_free(struct bt_ascs_ase *ase)
 		bt_bap_iso_unbind_ep(ase->ep.iso, &ase->ep);
 	}
 
-	bt_conn_unref(ase->conn);
-	ase->conn = NULL;
+	bt_conn_drop(&ase->conn);
+	ase->state_pending = BT_BAP_EP_STATE_IDLE;
+	ase->has_pending_state = false;
 
 	(void)k_work_cancel_delayable(&ase->disconnect_work);
-	(void)k_work_cancel_delayable(&ase->state_transition_work);
 }
 
 static int ase_state_notify(struct bt_ascs_ase *ase)
 {
 	struct bt_conn *conn = ase->conn;
 	struct bt_conn_info conn_info;
-	uint16_t max_ntf_size;
+	int max_ntf_size;
 	uint16_t ntf_size;
 	int err;
 
@@ -221,7 +245,12 @@ static int ase_state_notify(struct bt_ascs_ase *ase)
 
 	ascs_ep_get_status(&ase->ep, &ase_buf);
 
-	max_ntf_size = bt_audio_get_max_ntf_size(conn);
+	max_ntf_size = bt_att_get_max_notify_size(conn, BT_ATT_CHAN_OPT_NONE);
+	if (max_ntf_size < 0) {
+		__ASSERT(max_ntf_size != -EINVAL, "Unexpected -EINVAL");
+		k_sem_give(&ase_buf_sem);
+		return max_ntf_size;
+	}
 
 	ntf_size = MIN(max_ntf_size, ase_buf.len);
 	if (ntf_size < ase_buf.len) {
@@ -334,8 +363,8 @@ static void ase_enter_state_codec_configured(struct bt_ascs_ase *ase)
 	stream->iso = NULL;
 
 	ops = stream->ops;
-	if (ops != NULL && ops->configured != NULL) {
-		ops->configured(stream, &ase->ep.qos_pref);
+	if (ops != NULL && ops->codec_configured != NULL) {
+		ops->codec_configured(stream, &ase->ep.qos_pref);
 	}
 }
 
@@ -349,8 +378,8 @@ static void ase_enter_state_qos_configured(struct bt_ascs_ase *ase)
 	ase->ep.receiver_ready = false;
 
 	ops = stream->ops;
-	if (ops != NULL && ops->qos_set != NULL) {
-		ops->qos_set(stream);
+	if (ops != NULL && ops->qos_configured != NULL) {
+		ops->qos_configured(stream);
 	}
 }
 
@@ -509,45 +538,25 @@ static void ase_enter_state_releasing(struct bt_ascs_ase *ase)
 	}
 }
 
-static void state_transition_work_handler(struct k_work *work)
+static struct ascs_client *client_from_conn(const struct bt_conn *conn)
 {
-	struct k_work_delayable *d_work = k_work_delayable_from_work(work);
-	struct bt_ascs_ase *ase = CONTAINER_OF(d_work, struct bt_ascs_ase, state_transition_work);
-	const enum bt_bap_ep_state new_state = ase->state_pending;
-	const enum bt_bap_ep_state old_state = ase->ep.state;
-	int err;
-
-	ase->ep.state = new_state;
-
-	/* Notify ASE state */
-	if (ase->conn != NULL) {
-		err = ase_state_notify(ase);
-		if (err == -ENOMEM) {
-			struct bt_conn_info info;
-			uint32_t retry_delay_us;
-
-			/* Revert back to old state */
-			ase->ep.state = old_state;
-
-			err = bt_conn_get_info(ase->conn, &info);
-			__ASSERT_NO_MSG(err == 0);
-
-			retry_delay_us = info.le.interval_us;
-
-			/* Reschedule the state transition */
-			err = k_work_reschedule(d_work, K_USEC(retry_delay_us));
-			if (err >= 0) {
-				LOG_DBG("Out of buffers for ase state notification. "
-					"Will retry in %dus",
-					retry_delay_us);
-				return;
-			}
-		}
-
-		if (err < 0) {
-			LOG_ERR("Failed to notify ASE state (err %d)", err);
+	ARRAY_FOR_EACH_PTR(ascs.clients, client) {
+		if (client->conn == conn) {
+			return client;
 		}
 	}
+
+	return NULL;
+}
+
+/**
+ * @brief Perform actions **after** a state change
+ *
+ * @param ase The ASE to do the post-state transition for
+ */
+static void execute_post_state_transition(struct bt_ascs_ase *ase, enum bt_bap_ep_state old_state)
+{
+	const enum bt_bap_ep_state new_state = ase->ep.state;
 
 	LOG_DBG("ase %p ep %p id 0x%02x %s -> %s", ase, &ase->ep, ASE_ID(ase),
 		bt_bap_ep_state_str(old_state), bt_bap_ep_state_str(new_state));
@@ -599,108 +608,143 @@ static void state_transition_work_handler(struct k_work *work)
 		ase_enter_state_releasing(ase);
 		break;
 	default:
-		__ASSERT_PRINT("Invalid state %d", new_state);
+		LOG_ERR("Invalid state %d", new_state);
+	}
+}
+
+static int execute_state_transition(struct bt_ascs_ase *ase)
+{
+	const enum bt_bap_ep_state new_state = ase->state_pending;
+	const enum bt_bap_ep_state old_state = ase->ep.state;
+	int err;
+
+	__ASSERT_NO_MSG(ase->has_pending_state);
+
+	ase->ep.state = new_state;
+
+	/* Notify ASE state if not force releasing */
+	if (ase->conn != NULL && !ase->force_releasing) {
+		err = ase_state_notify(ase);
+		if (err == -ENOMEM) {
+			/* Revert back to old state */
+			ase->ep.state = old_state;
+			return err;
+		}
+
+		if (err < 0) {
+			LOG_ERR("Failed to notify ASE %p state (err %d)", ase, err);
+			return err;
+		}
+	}
+
+	ase->has_pending_state = false;
+
+	execute_post_state_transition(ase, old_state);
+
+	return 0;
+}
+
+static void reschedule_notify_work(struct ascs_client *client)
+{
+	struct bt_conn_info info;
+	uint32_t retry_delay_us;
+	__maybe_unused int err;
+
+	err = bt_conn_get_info(client->conn, &info);
+	__ASSERT_NO_MSG(err == 0);
+
+	retry_delay_us = info.le.interval_us;
+
+	/* Reschedule the state transition */
+	err = k_work_reschedule(&client->notify_work, K_USEC(retry_delay_us));
+	__ASSERT(err >= 0, "Failed to reschedule notify_work for client %p (conn %p): %d", client,
+		 client->conn, err);
+
+	LOG_DBG("Out of buffers for notification. Will retry in %dus", retry_delay_us);
+}
+
+static void notify_work_handler(struct k_work *work)
+{
+	struct ascs_client *client =
+		CONTAINER_OF(k_work_delayable_from_work(work), struct ascs_client, notify_work);
+
+	if (client->rsp_building) {
+		/* Response is building, so do not attempt to send any incomplete notifications */
+		reschedule_notify_work(client);
+		return;
+	}
+
+	if (client->rsp_pending) {
+		const int err = control_point_notify(client);
+
+		if (err == -ENOMEM) {
+			reschedule_notify_work(client);
+			return;
+		}
+
+		net_buf_simple_reset(&client->cp_rsp_buf);
+		client->rsp_pending = false;
+
+		/* Any other error will be non-recoverable (BT disabled, conn disconnected,
+		 * client unsubscribed, ASCS unregistered, etc. so don't attempt to reschedule
+		 * or to send any other notifications for this client.
+		 */
+		if (err != 0) {
+			return;
+		}
+	}
+
+	ARRAY_FOR_EACH_PTR(ascs.ase_pool, ase) {
+		if (ase->conn == client->conn && ase->has_pending_state) {
+			const int err = execute_state_transition(ase);
+
+			if (err == -ENOMEM) {
+				reschedule_notify_work(client);
+				return;
+			}
+
+			/* Any other error will be non-recoverable (BT disabled, conn disconnected,
+			 * client unsubscribed, ASCS unregistered, etc. so don't attempt to
+			 * reschedule or to send any other notifications for this client.
+			 */
+			if (err != 0) {
+				return;
+			}
+		}
 	}
 }
 
 int ascs_ep_set_state(struct bt_bap_ep *ep, enum bt_bap_ep_state state)
 {
 	struct bt_ascs_ase *ase = CONTAINER_OF(ep, struct bt_ascs_ase, ep);
-	const enum bt_bap_ep_state old_state = ep->state;
-	bool valid_state_transition = false;
+	struct ascs_client *client = client_from_conn(ase->conn);
 	int err;
 
-	switch (state) {
-	case BT_BAP_EP_STATE_IDLE:
-		valid_state_transition = true;
-		break;
-	case BT_BAP_EP_STATE_CODEC_CONFIGURED:
-		switch (old_state) {
-		case BT_BAP_EP_STATE_IDLE:
-		case BT_BAP_EP_STATE_CODEC_CONFIGURED:
-		case BT_BAP_EP_STATE_QOS_CONFIGURED:
-		case BT_BAP_EP_STATE_RELEASING:
-			valid_state_transition = true;
-			break;
-		default:
-			break;
-		} break;
-	case BT_BAP_EP_STATE_QOS_CONFIGURED:
-		switch (old_state) {
-		case BT_BAP_EP_STATE_CODEC_CONFIGURED:
-		case BT_BAP_EP_STATE_QOS_CONFIGURED:
-			valid_state_transition = true;
-			break;
-		case BT_BAP_EP_STATE_DISABLING:
-			valid_state_transition = ep->dir == BT_AUDIO_DIR_SOURCE;
-			break;
-		case BT_BAP_EP_STATE_ENABLING:
-		case BT_BAP_EP_STATE_STREAMING:
-			/* Source ASE transition Streaming->QoS configured is valid on case of CIS
-			 * link-loss.
-			 */
-			valid_state_transition =
-				ep->dir == BT_AUDIO_DIR_SINK || ase->unexpected_iso_link_loss;
-			break;
-		default:
-			break;
-		} break;
-	case BT_BAP_EP_STATE_ENABLING:
-		switch (old_state) {
-		case BT_BAP_EP_STATE_QOS_CONFIGURED:
-		case BT_BAP_EP_STATE_ENABLING:
-			valid_state_transition = true;
-			break;
-		default:
-			break;
-		} break;
-	case BT_BAP_EP_STATE_STREAMING:
-		switch (old_state) {
-		case BT_BAP_EP_STATE_ENABLING:
-		case BT_BAP_EP_STATE_STREAMING:
-			valid_state_transition = true;
-			break;
-		default:
-			break;
-		} break;
-	case BT_BAP_EP_STATE_DISABLING:
-		switch (old_state) {
-		case BT_BAP_EP_STATE_ENABLING:
-		case BT_BAP_EP_STATE_STREAMING:
-			valid_state_transition = ep->dir == BT_AUDIO_DIR_SOURCE;
-			break;
-		default:
-			break;
-		} break;
-	case BT_BAP_EP_STATE_RELEASING:
-		switch (old_state) {
-		case BT_BAP_EP_STATE_CODEC_CONFIGURED:
-		case BT_BAP_EP_STATE_QOS_CONFIGURED:
-		case BT_BAP_EP_STATE_ENABLING:
-		case BT_BAP_EP_STATE_STREAMING:
-			valid_state_transition = true;
-			break;
-		case BT_BAP_EP_STATE_DISABLING:
-			valid_state_transition = ep->dir == BT_AUDIO_DIR_SOURCE;
-			break;
-		default:
-			break;
-		} break;
-	default:
-		__ASSERT_PRINT("Unhandled state %d", state);
-		break;
+	if (client == NULL) {
+		LOG_ERR("Could not set state for NULL client");
+		return -EINVAL;
 	}
 
-	if (!valid_state_transition) {
-		BT_ASSERT_MSG(false, "Invalid state transition: %s -> %s",
-			      bt_bap_ep_state_str(old_state), bt_bap_ep_state_str(state));
-
+	if (!bt_bap_stream_valid_state_transition(ep, state)) {
 		return -EBADMSG;
 	}
 
-	ase->state_pending = state;
+	/* Take semaphore here in case that `ase_state_notify` is constructing the new state
+	 * to avoid modifying the `state_pending` value.
+	 */
+	err = k_sem_take(&ase_buf_sem, ASE_BUF_SEM_TIMEOUT);
+	if (err != 0) {
+		LOG_WRN("Failed to take ase_buf_sem: %d", err);
 
-	err = k_work_schedule(&ase->state_transition_work, K_NO_WAIT);
+		return err;
+	}
+
+	ase->state_pending = state;
+	ase->has_pending_state = true;
+
+	k_sem_give(&ase_buf_sem);
+
+	err = k_work_schedule(&client->notify_work, K_NO_WAIT);
 	if (err < 0) {
 		LOG_ERR("Failed to schedule state transition work err %d", err);
 		return err;
@@ -730,7 +774,7 @@ static void ascs_ep_get_status_config(struct bt_bap_ep *ep, struct net_buf_simpl
 
 	LOG_DBG("dir %s unframed_supported 0x%02x phy 0x%02x rtn %u "
 		"latency %u pd_min %u pd_max %u pref_pd_min %u pref_pd_max %u codec id 0x%02x",
-		bt_audio_dir_str(ep->dir), pref->unframed_supported, pref->phy, pref->rtn,
+		bt_audio_dir_to_str(ep->dir), pref->unframed_supported, pref->phy, pref->rtn,
 		pref->latency, pref->pd_min, pref->pd_max, pref->pref_pd_min, pref->pref_pd_max,
 		ep->stream->codec_cfg->id);
 
@@ -755,7 +799,7 @@ static void ascs_ep_get_status_qos(struct bt_bap_ep *ep, struct net_buf_simple *
 
 	LOG_DBG("dir %s codec id 0x%02x interval %u framing 0x%02x phy 0x%02x "
 		"rtn %u latency %u pd %u",
-		bt_audio_dir_str(ep->dir), ep->stream->codec_cfg->id, ep->stream->qos->interval,
+		bt_audio_dir_to_str(ep->dir), ep->stream->codec_cfg->id, ep->stream->qos->interval,
 		ep->stream->qos->framing, ep->stream->qos->phy, ep->stream->qos->rtn,
 		ep->stream->qos->latency, ep->stream->qos->pd);
 }
@@ -768,11 +812,15 @@ static void ascs_ep_get_status_enable(struct bt_bap_ep *ep, struct net_buf_simpl
 	enable->cig_id = ep->cig_id;
 	enable->cis_id = ep->cis_id;
 
+#if CONFIG_BT_AUDIO_CODEC_CFG_MAX_METADATA_SIZE > 0
 	enable->metadata_len = ep->codec_cfg.meta_len;
 	net_buf_simple_add_mem(buf, ep->codec_cfg.meta, ep->codec_cfg.meta_len);
+#else
+	enable->metadata_len = 0U;
+#endif /* CONFIG_BT_AUDIO_CODEC_CFG_MAX_METADATA_SIZE > 0 */
 
-	LOG_DBG("dir %s cig 0x%02x cis 0x%02x",
-		bt_audio_dir_str(ep->dir), ep->cig_id, ep->cis_id);
+	LOG_DBG("dir %s cig 0x%02x cis 0x%02x", bt_audio_dir_to_str(ep->dir), ep->cig_id,
+		ep->cis_id);
 }
 
 static ssize_t ascs_ase_read_status_idle(struct bt_conn *conn, const struct bt_gatt_attr *attr,
@@ -832,7 +880,7 @@ static int ascs_iso_accept(const struct bt_iso_accept_info *info, struct bt_iso_
 {
 	LOG_DBG("conn %p", (void *)info->acl);
 
-	for (size_t i = 0; i < ARRAY_SIZE(ascs.ase_pool); i++) {
+	for (size_t i = 0U; i < ARRAY_SIZE(ascs.ase_pool); i++) {
 		struct bt_ascs_ase *ase = &ascs.ase_pool[i];
 		enum bt_bap_ep_state state;
 		struct bt_iso_chan *chan;
@@ -1000,7 +1048,7 @@ static void ascs_ep_iso_connected(struct bt_bap_ep *ep)
 	 */
 	ascs_update_sdu_size(ep);
 
-	LOG_DBG("stream %p ep %p dir %s", stream, ep, bt_audio_dir_str(ep->dir));
+	LOG_DBG("stream %p ep %p dir %s", stream, ep, bt_audio_dir_to_str(ep->dir));
 
 #if defined(CONFIG_BT_BAP_DEBUG_STREAM_SEQ_NUM)
 	/* reset sequence number */
@@ -1115,35 +1163,45 @@ static void ascs_ase_cfg_changed(const struct bt_gatt_attr *attr,
 	LOG_DBG("attr %p value 0x%04x", attr, value);
 }
 
-#define CP_RSP_BUF_SIZE                                                                            \
-	(sizeof(struct bt_ascs_cp_rsp) + (ASE_COUNT * sizeof(struct bt_ascs_cp_ase_rsp)))
+static struct net_buf_simple *ascs_cp_rsp_get(const struct bt_conn *conn)
+{
+	struct ascs_client *client = client_from_conn(conn);
 
-/* Ensure that the cp_rsp_buf can fit in any notification
- * (sizeof buffer - header for notification)
- */
-BUILD_ASSERT(BT_ATT_BUF_SIZE - NTF_HEADER_SIZE >= CP_RSP_BUF_SIZE,
-	     "BT_ATT_BUF_SIZE not large enough to hold responses for all ASEs");
-NET_BUF_SIMPLE_DEFINE_STATIC(cp_rsp_buf, CP_RSP_BUF_SIZE);
+	if (client != NULL) {
+		return &client->cp_rsp_buf;
+	}
 
-static void ascs_cp_rsp_init(uint8_t op)
+	return NULL;
+}
+
+static void ascs_cp_rsp_init(struct net_buf_simple *buf, uint8_t op)
 {
 	struct bt_ascs_cp_rsp *rsp;
 
-	net_buf_simple_reset(&cp_rsp_buf);
+	net_buf_simple_reset(buf);
 
-	rsp = net_buf_simple_add(&cp_rsp_buf, sizeof(*rsp));
+	rsp = net_buf_simple_add(buf, sizeof(*rsp));
 	rsp->op = op;
-	rsp->num_ase = 0;
+	rsp->num_ase = 0U;
 }
 
 /* Add response to an opcode/ASE ID */
-static void ascs_cp_rsp_add(uint8_t id, uint8_t code, uint8_t reason)
+static void ascs_cp_rsp_add(const struct bt_conn *conn, uint8_t ase_id, uint8_t code,
+			    uint8_t reason)
 {
-	struct bt_ascs_cp_rsp *rsp = (void *)cp_rsp_buf.__buf;
+	struct net_buf_simple *buf = ascs_cp_rsp_get(conn);
+
+	if (buf == NULL) {
+		LOG_WRN("Failed to get cp_rsp_buf for conn %p with addr %s", conn,
+			bt_conn_dst_str(conn));
+		return;
+	}
+
+	struct bt_ascs_cp_rsp *rsp = (void *)buf->__buf;
 	struct bt_ascs_cp_ase_rsp *ase_rsp;
 
-	LOG_DBG("id 0x%02x code %s (0x%02x) reason %s (0x%02x)", id,
-		bt_ascs_rsp_str(code), code, bt_ascs_reason_str(reason), reason);
+	LOG_DBG("id 0x%02x code %s (0x%02x) reason %s (0x%02x)", ase_id, bt_ascs_rsp_str(code),
+		code, bt_ascs_reason_str(reason), reason);
 
 	if (rsp->num_ase == BT_ASCS_UNSUPP_OR_LENGTH_ERR_NUM_ASE) {
 		return;
@@ -1162,15 +1220,16 @@ static void ascs_cp_rsp_add(uint8_t id, uint8_t code, uint8_t reason)
 		break;
 	}
 
-	ase_rsp = net_buf_simple_add(&cp_rsp_buf, sizeof(*ase_rsp));
-	ase_rsp->id = id;
+	ase_rsp = net_buf_simple_add(buf, sizeof(*ase_rsp));
+	ase_rsp->ase_id = ase_id;
 	ase_rsp->code = code;
 	ase_rsp->reason = reason;
 }
 
-static void ascs_cp_rsp_success(uint8_t id)
+static void ascs_cp_rsp_success(struct bt_ascs_ase *ase)
 {
-	ascs_cp_rsp_add(id, BT_BAP_ASCS_RSP_CODE_SUCCESS, BT_BAP_ASCS_REASON_NONE);
+	ascs_cp_rsp_add(ase->conn, ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_SUCCESS,
+			BT_BAP_ASCS_REASON_NONE);
 }
 
 static int ase_release(struct bt_ascs_ase *ase, uint8_t reason, struct bt_bap_ascs_rsp *rsp)
@@ -1185,13 +1244,19 @@ static int ase_release(struct bt_ascs_ase *ase, uint8_t reason, struct bt_bap_as
 		return -EBADMSG;
 	}
 
-	if (unicast_server_cb == NULL || unicast_server_cb->release == NULL) {
+	if (ase->has_pending_state) {
+		*rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED, BT_BAP_ASCS_REASON_NONE);
+		LOG_DBG("Rejecting due to ASE %p having a pending state change", ase);
+		return -EBUSY;
+	}
+
+	if (ascs_cb == NULL || ascs_cb->release == NULL) {
 		*rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
 				       BT_BAP_ASCS_REASON_NONE);
 		return -ENOTSUP;
 	}
 
-	err = unicast_server_cb->release(ase->ep.stream, rsp);
+	err = ascs_cb->release(ase->ep.stream, rsp);
 	if (err != 0) {
 		if (rsp->code == BT_BAP_ASCS_RSP_CODE_SUCCESS) {
 			*rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
@@ -1213,6 +1278,11 @@ static int ase_release(struct bt_ascs_ase *ase, uint8_t reason, struct bt_bap_as
 
 int bt_ascs_release_ase(struct bt_bap_ep *ep)
 {
+	if (!bt_ascs_has_ep(ep)) {
+		LOG_DBG("ep %p not in ASCS", ep);
+		return -EINVAL;
+	}
+
 	struct bt_ascs_ase *ase = CONTAINER_OF(ep, struct bt_ascs_ase, ep);
 	const enum bt_bap_ep_state state = ep->state;
 
@@ -1247,14 +1317,20 @@ static int ase_disable(struct bt_ascs_ase *ase, uint8_t reason, struct bt_bap_as
 		return -EBADMSG;
 	}
 
+	if (ase->has_pending_state) {
+		*rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED, BT_BAP_ASCS_REASON_NONE);
+		LOG_DBG("Rejecting due to ASE %p having a pending state change", ase);
+		return -EBUSY;
+	}
+
 	stream = ep->stream;
 
-	if (unicast_server_cb == NULL || unicast_server_cb->disable == NULL) {
+	if (ascs_cb == NULL || ascs_cb->disable == NULL) {
 		*rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED, BT_BAP_ASCS_REASON_NONE);
 		return -ENOTSUP;
 	}
 
-	err = unicast_server_cb->disable(stream, rsp);
+	err = ascs_cb->disable(stream, rsp);
 	if (err != 0) {
 		if (rsp->code == BT_BAP_ASCS_RSP_CODE_SUCCESS) {
 			*rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
@@ -1283,39 +1359,142 @@ static int ase_disable(struct bt_ascs_ase *ase, uint8_t reason, struct bt_bap_as
 
 int bt_ascs_disable_ase(struct bt_bap_ep *ep)
 {
+	if (!bt_ascs_has_ep(ep)) {
+		LOG_DBG("ep %p not in ASCS", ep);
+		return -EINVAL;
+	}
+
 	struct bt_ascs_ase *ase = CONTAINER_OF(ep, struct bt_ascs_ase, ep);
 
 	return ase_disable(ase, BT_HCI_ERR_LOCALHOST_TERM_CONN, BT_BAP_ASCS_RSP_NULL);
 }
 
+static void force_ase_release(struct bt_ascs_ase *ase, uint8_t reason)
+{
+	struct ascs_client *client;
+	struct k_work_sync sync;
+
+	(void)k_work_cancel_delayable_sync(&ase->disconnect_work, &sync);
+
+	if (ase->conn == NULL) {
+		client = NULL;
+	} else {
+		client = client_from_conn(ase->conn);
+
+		__ASSERT(client != NULL, "Failed to client for ASE %p with conn %p", ase,
+			 ase->conn);
+		(void)k_work_cancel_delayable_sync(&client->notify_work, &sync);
+	}
+
+	/* Execute and pending state transitions to call the appropriate callbacks */
+	if (ase->has_pending_state) {
+		const enum bt_bap_ep_state old_state = ase->ep.state;
+
+		ase->ep.state = ase->state_pending;
+		execute_post_state_transition(ase, old_state);
+	}
+
+	/* If the ASE is not idle we do a local release*/
+	if (ase->ep.state != BT_BAP_EP_STATE_IDLE) {
+		const enum bt_bap_ep_state old_state = ase->ep.state;
+
+		ase->ep.reason = reason;
+		ase->ep.state = BT_BAP_EP_STATE_RELEASING;
+		execute_post_state_transition(ase, old_state);
+
+		/* Entering the releasing state may attempt to disconnect the CIS */
+		if (k_work_delayable_is_pending(&ase->disconnect_work)) {
+			/* Force any disconnect work to complete */
+			(void)k_work_cancel_delayable_sync(&ase->disconnect_work, &sync);
+			ascs_disconnect_stream_work_handler(&ase->disconnect_work.work);
+		}
+
+		/* Entering releasing state may trigger a work item to handle the
+		 * BT_BAP_EP_STATE_RELEASING -> BT_BAP_EP_STATE_IDLE state, which we will just
+		 * cancel as we force that transition below
+		 */
+		if (client != NULL) {
+			(void)k_work_cancel_delayable_sync(&client->notify_work, &sync);
+		}
+	}
+
+	/* Finalize the releasing operation if not already completed */
+	if (ase->ep.state != BT_BAP_EP_STATE_IDLE) {
+		const enum bt_bap_ep_state old_state = ase->ep.state;
+
+		ase->ep.state = BT_BAP_EP_STATE_IDLE;
+		execute_post_state_transition(ase, old_state);
+
+		/* At this point, `ase` object have been free'd */
+	}
+
+	__ASSERT(!k_work_delayable_is_pending(&ase->disconnect_work),
+		 "ase %p still has pending disconnect_work", ase);
+	__ASSERT(ase->ep.state == BT_BAP_EP_STATE_IDLE, "Unexpected ASE state: %d", ase->ep.state);
+	__ASSERT(!ase->has_pending_state, "Unexpected pending ASE state: %d", ase->state_pending);
+}
+
 static void disconnected(struct bt_conn *conn, uint8_t reason)
 {
-	for (size_t i = 0; i < ARRAY_SIZE(ascs.ase_pool); i++) {
+	struct ascs_client *client;
+	struct k_work_sync sync;
+
+	if (bt_conn_get_security(conn) < BT_SECURITY_L2 ||
+	    !bt_conn_is_type(conn, BT_CONN_TYPE_LE)) {
+		return;
+	}
+
+	client = client_from_conn(conn);
+	__ASSERT(client != NULL, "Failed to remove client address %s for conn %p",
+		 bt_conn_dst_str(conn), conn);
+
+	(void)k_work_cancel_delayable_sync(&client->notify_work, &sync);
+
+	for (size_t i = 0U; i < ARRAY_SIZE(ascs.ase_pool); i++) {
 		struct bt_ascs_ase *ase = &ascs.ase_pool[i];
 
 		if (ase->conn != conn) {
 			continue;
 		}
 
-		if (ase->ep.state != BT_BAP_EP_STATE_IDLE) {
-			/* We must set the state to idle when the ACL is disconnected immediately,
-			 * as when the ACL disconnect callbacks have been called, the application
-			 * should expect there to be only a single reference to the bt_conn pointer
-			 * from the stack.
-			 * We trigger the work handler directly rather than e.g. calling
-			 * ase_enter_state_idle to trigger "regular" state change behavior (such) as
-			 * calling stream->stopped when leaving the streaming state.
-			 */
-			ase->ep.reason = reason;
-			ase->state_pending = BT_BAP_EP_STATE_IDLE;
-			state_transition_work_handler(&ase->state_transition_work.work);
-			/* At this point, `ase` object have been free'd */
-		}
+		/* Release the ASE, finalizing any pending state transitions */
+		force_ase_release(ase, reason);
 	}
+
+	net_buf_simple_reset(&client->cp_rsp_buf);
+	client->rsp_pending = false;
+	bt_conn_drop(&client->conn);
+}
+
+static void ascs_security_changed_cb(struct bt_conn *conn, bt_security_t level,
+				     enum bt_security_err security_err)
+{
+	struct ascs_client *client;
+
+	if (security_err != 0 || level < BT_SECURITY_L2 ||
+	    !bt_conn_is_type(conn, BT_CONN_TYPE_LE)) {
+		return;
+	}
+
+	client = client_from_conn(conn);
+	if (client == NULL) {
+		__maybe_unused bool added = false;
+
+		ARRAY_FOR_EACH_PTR(ascs.clients, new_client) {
+			if (new_client->conn == NULL) {
+				new_client->conn = bt_conn_ref(conn);
+				added = true;
+				break;
+			}
+		}
+
+		__ASSERT(added, "Failed to add conn %p", conn);
+	} /* else Already there - Can happen if security changes multiple times */
 }
 
 BT_CONN_CB_DEFINE(conn_cb) = {
 	.disconnected = disconnected,
+	.security_changed = ascs_security_changed_cb,
 };
 
 struct bap_iso_find_params {
@@ -1403,21 +1582,21 @@ static void ase_init(struct bt_ascs_ase *ase, struct bt_conn *conn, uint8_t id)
 	ase->conn = bt_conn_ref(conn);
 
 	/* Lookup ASE characteristic */
-	bt_gatt_foreach_attr_type(0x0001, 0xffff, ASE_UUID(id), NULL, 0, ase_attr_cb, ase);
+	bt_gatt_foreach_attr_type(BT_ATT_FIRST_ATTRIBUTE_HANDLE, BT_ATT_LAST_ATTRIBUTE_HANDLE,
+				  ASE_UUID(id), NULL, 0U, ase_attr_cb, ase);
 
 	__ASSERT(ase->attr, "ASE characteristic not found\n");
 
 	k_work_init_delayable(&ase->disconnect_work, ascs_disconnect_stream_work_handler);
-	k_work_init_delayable(&ase->state_transition_work, state_transition_work_handler);
 }
 
 static struct bt_ascs_ase *ase_new(struct bt_conn *conn, uint8_t id)
 {
 	struct bt_ascs_ase *ase = NULL;
 
-	__ASSERT(id > 0 && id <= ASE_COUNT, "invalid ASE_ID 0x%02x", id);
+	__ASSERT(id > 0U && id <= ASE_COUNT, "invalid ASE_ID 0x%02x", id);
 
-	for (size_t i = 0; i < ARRAY_SIZE(ascs.ase_pool); i++) {
+	for (size_t i = 0U; i < ARRAY_SIZE(ascs.ase_pool); i++) {
 		if (ascs.ase_pool[i].conn == NULL) {
 			ase = &ascs.ase_pool[i];
 			break;
@@ -1437,7 +1616,7 @@ static struct bt_ascs_ase *ase_new(struct bt_conn *conn, uint8_t id)
 
 static struct bt_ascs_ase *ase_find(struct bt_conn *conn, uint8_t id)
 {
-	for (size_t i = 0; i < ARRAY_SIZE(ascs.ase_pool); i++) {
+	for (size_t i = 0U; i < ARRAY_SIZE(ascs.ase_pool); i++) {
 		struct bt_ascs_ase *ase = &ascs.ase_pool[i];
 
 		if (ase->conn == conn && ASE_ID(ase) == id) {
@@ -1515,14 +1694,14 @@ static int ascs_ep_set_codec(struct bt_bap_ep *ep, uint8_t target_latency, uint8
 
 	codec_cfg = &ep->codec_cfg;
 
-	LOG_DBG("ep %p dir %s codec id 0x%02x cid 0x%04x vid 0x%04x len %u",
-		ep, bt_audio_dir_str(ep->dir), id, cid, vid, len);
+	LOG_DBG("ep %p dir %s codec id 0x%02x cid 0x%04x vid 0x%04x len %u", ep,
+		bt_audio_dir_to_str(ep->dir), id, cid, vid, len);
 
 	codec_cap = bt_pacs_get_codec_cap(ep->dir, &codec_id);
 	if (codec_cap == NULL) {
 		LOG_DBG("Codec with id 0x%02x cid 0x%04x and vid 0x%04x for dir %s is not "
 			"supported by our capabilities",
-			codec_id.id, codec_id.cid, codec_id.vid, bt_audio_dir_str(ep->dir));
+			codec_id.id, codec_id.cid, codec_id.vid, bt_audio_dir_to_str(ep->dir));
 
 		*rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_CONF_INVALID,
 				       BT_BAP_ASCS_REASON_CODEC);
@@ -1558,14 +1737,14 @@ static int ase_config(struct bt_ascs_ase *ase, const struct bt_ascs_config *cfg)
 
 	if (!IN_RANGE(cfg->latency, BT_ASCS_CONFIG_LATENCY_LOW, BT_ASCS_CONFIG_LATENCY_HIGH)) {
 		LOG_WRN("Invalid latency: 0x%02x", cfg->latency);
-		ascs_cp_rsp_add(ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_CONF_INVALID,
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_CONF_INVALID,
 				BT_BAP_ASCS_REASON_LATENCY);
 		return -EINVAL;
 	}
 
 	if (!IN_RANGE(cfg->phy, BT_ASCS_CONFIG_PHY_LE_1M, BT_ASCS_CONFIG_PHY_LE_CODED)) {
 		LOG_WRN("Invalid PHY: 0x%02x", cfg->phy);
-		ascs_cp_rsp_add(ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_CONF_INVALID,
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_CONF_INVALID,
 				BT_BAP_ASCS_REASON_PHY);
 		return -EINVAL;
 	}
@@ -1586,9 +1765,16 @@ static int ase_config(struct bt_ascs_ase *ase, const struct bt_ascs_config *cfg)
 		break;
 	default:
 		LOG_WRN("Invalid operation in state: %s", bt_bap_ep_state_str(ase->ep.state));
-		ascs_cp_rsp_add(ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
 				BT_BAP_ASCS_REASON_NONE);
 		return -EINVAL;
+	}
+
+	if (ase->has_pending_state) {
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
+				BT_BAP_ASCS_REASON_NONE);
+		LOG_DBG("Rejecting due to ASE %p having a pending state change", ase);
+		return -EBUSY;
 	}
 
 	/* Store current codec configuration to be able to restore it
@@ -1602,19 +1788,18 @@ static int ase_config(struct bt_ascs_ase *ase, const struct bt_ascs_config *cfg)
 	if (err != 0) {
 		ascs_app_rsp_warn_valid(&rsp);
 		(void)memcpy(&ase->ep.codec_cfg, &codec_cfg, sizeof(codec_cfg));
-		ascs_cp_rsp_add(ASE_ID(ase), rsp.code, rsp.reason);
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), rsp.code, rsp.reason);
 		return err;
 	}
 
-	if (unicast_server_cb == NULL) {
+	if (ascs_cb == NULL) {
 		err = -ENOTSUP;
 		rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED, BT_BAP_ASCS_REASON_NONE);
 	} else if (ase->ep.stream != NULL) {
 		stream = ase->ep.stream;
-		if (unicast_server_cb->reconfig != NULL) {
-			err = unicast_server_cb->reconfig(ase->ep.stream, ase->ep.dir,
-							  &ase->ep.codec_cfg, &ase->ep.qos_pref,
-							  &rsp);
+		if (ascs_cb->reconfig != NULL) {
+			err = ascs_cb->reconfig(ase->ep.stream, ase->ep.dir, &ase->ep.codec_cfg,
+						&ase->ep.qos_pref, &rsp);
 		} else {
 			err = -ENOTSUP;
 			rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
@@ -1636,10 +1821,9 @@ static int ase_config(struct bt_ascs_ase *ase, const struct bt_ascs_config *cfg)
 		}
 	} else {
 		stream = NULL;
-		if (unicast_server_cb->config != NULL) {
-			err = unicast_server_cb->config(ase->conn, &ase->ep, ase->ep.dir,
-							&ase->ep.codec_cfg, &stream,
-							&ase->ep.qos_pref, &rsp);
+		if (ascs_cb->config != NULL) {
+			err = ascs_cb->config(ase->conn, &ase->ep, ase->ep.dir, &ase->ep.codec_cfg,
+					      &stream, &ase->ep.qos_pref, &rsp);
 		} else {
 			err = -ENOTSUP;
 			rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
@@ -1678,12 +1862,12 @@ static int ase_config(struct bt_ascs_ase *ase, const struct bt_ascs_config *cfg)
 			rsp.code, rsp.reason);
 
 		(void)memcpy(&ase->ep.codec_cfg, &codec_cfg, sizeof(codec_cfg));
-		ascs_cp_rsp_add(ASE_ID(ase), rsp.code, rsp.reason);
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), rsp.code, rsp.reason);
 
 		return err;
 	}
 
-	ascs_cp_rsp_success(ASE_ID(ase));
+	ascs_cp_rsp_success(ase);
 
 	bt_bap_stream_attach(ase->conn, stream, &ase->ep);
 	stream->codec_cfg = &ase->ep.codec_cfg;
@@ -1695,7 +1879,7 @@ static int ase_config(struct bt_ascs_ase *ase, const struct bt_ascs_config *cfg)
 
 static struct bt_bap_ep *ep_lookup_stream(struct bt_conn *conn, struct bt_bap_stream *stream)
 {
-	for (size_t i = 0; i < ARRAY_SIZE(ascs.ase_pool); i++) {
+	for (size_t i = 0U; i < ARRAY_SIZE(ascs.ase_pool); i++) {
 		struct bt_ascs_ase *ase = &ascs.ase_pool[i];
 
 		if (ase->conn == conn && ase->ep.stream == stream) {
@@ -1754,7 +1938,7 @@ int bt_ascs_config_ase(struct bt_conn *conn, struct bt_bap_stream *stream,
 	if (codec_cap == NULL) {
 		LOG_DBG("Codec with id 0x%02x cid 0x%04x and vid 0x%04x for dir %s is not "
 			"supported by our capabilities",
-			codec_id.id, codec_id.cid, codec_id.vid, bt_audio_dir_str(ep->dir));
+			codec_id.id, codec_id.cid, codec_id.vid, bt_audio_dir_to_str(ep->dir));
 		return -ENOENT;
 	}
 
@@ -1763,7 +1947,6 @@ int bt_ascs_config_ase(struct bt_conn *conn, struct bt_bap_stream *stream,
 	ep->qos_pref = *qos_pref;
 
 	bt_bap_stream_attach(conn, stream, ep);
-	stream->codec_cfg = &ep->codec_cfg;
 
 	err = ascs_ep_set_state(ep, BT_BAP_EP_STATE_CODEC_CONFIGURED);
 	if (err != 0) {
@@ -1775,12 +1958,144 @@ int bt_ascs_config_ase(struct bt_conn *conn, struct bt_bap_stream *stream,
 	return 0;
 }
 
+int bt_ascs_reconfig_ase(struct bt_bap_ep *ep, const struct bt_audio_codec_cfg *codec_cfg)
+{
+	/* rsp is not used for other purposes than to provide a pointer to the callback */
+	struct bt_bap_ascs_rsp rsp =
+		BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_SUCCESS, BT_BAP_ASCS_REASON_NONE);
+	enum bt_bap_ep_state state;
+	int err;
+
+	if (!bt_ascs_has_ep(ep)) {
+		LOG_DBG("ep %p not in ASCS", ep);
+		return -EINVAL;
+	}
+
+	state = ep->state;
+	switch (state) {
+		/* Valid only if ASE_State field =  0x01 (Codec Configured) */
+	case BT_BAP_EP_STATE_CODEC_CONFIGURED:
+		/* or 0x02 (QoS Configured) */
+	case BT_BAP_EP_STATE_QOS_CONFIGURED:
+		break;
+	default:
+		LOG_DBG("Invalid state: %s", bt_bap_ep_state_str(state));
+		return -EBADMSG;
+	}
+
+	if (ascs_cb != NULL && ascs_cb->reconfig != NULL) {
+		err = ascs_cb->reconfig(ep->stream, ep->dir, codec_cfg, &ep->qos_pref, &rsp);
+	} else {
+		err = -EOPNOTSUPP;
+	}
+
+	if (err != 0) {
+		return err;
+	}
+
+	(void)memcpy(&ep->codec_cfg, codec_cfg, sizeof(*codec_cfg));
+
+	return ascs_ep_set_state(ep, BT_BAP_EP_STATE_CODEC_CONFIGURED);
+}
+
+int bt_ascs_start_ase(struct bt_bap_ep *ep)
+{
+	/* rsp is not used for other purposes than to provide a pointer to the callback */
+	struct bt_bap_ascs_rsp rsp =
+		BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_SUCCESS, BT_BAP_ASCS_REASON_NONE);
+	int err;
+
+	if (!bt_ascs_has_ep(ep)) {
+		LOG_DBG("ep %p not in ASCS", ep);
+
+		return -EINVAL;
+	}
+
+	if (ep->dir != BT_AUDIO_DIR_SINK) {
+		LOG_DBG("Invalid operation for ep %p with dir %u", ep, ep->dir);
+
+		return -EINVAL;
+	}
+
+	if (ep->state != BT_BAP_EP_STATE_ENABLING) {
+		LOG_DBG("Invalid state: %s", bt_bap_ep_state_str(ep->state));
+
+		return -EBADMSG;
+	}
+
+	if (ascs_cb != NULL && ascs_cb->start != NULL) {
+		err = ascs_cb->start(ep->stream, &rsp);
+	} else {
+		err = -EOPNOTSUPP;
+	}
+
+	if (err != 0) {
+		return err;
+	}
+
+	/* If ISO is connected to go streaming state,
+	 * else wait for ISO to be connected
+	 */
+	if (ep->iso->chan.state == BT_ISO_STATE_CONNECTED) {
+		return ascs_ep_set_state(ep, BT_BAP_EP_STATE_STREAMING);
+	}
+
+	ep->receiver_ready = true;
+
+	return 0;
+}
+
+int bt_ascs_metadata_ase(struct bt_bap_ep *ep, const uint8_t meta[], size_t meta_len)
+{
+	/* rsp is not used for other purposes than to provide a pointer to the callback */
+	struct bt_bap_ascs_rsp rsp =
+		BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_SUCCESS, BT_BAP_ASCS_REASON_NONE);
+	enum bt_bap_ep_state state;
+	int err;
+
+	if (!bt_ascs_has_ep(ep)) {
+		LOG_DBG("ep %p not in ASCS", ep);
+		return -EINVAL;
+	}
+
+	state = ep->state;
+	switch (state) {
+		/* Valid for an ASE only if ASE_State field = 0x03 (Enabling) */
+	case BT_BAP_EP_STATE_ENABLING:
+		/* or 0x04 (Streaming) */
+	case BT_BAP_EP_STATE_STREAMING:
+		break;
+	default:
+		LOG_DBG("Invalid state: %s", bt_bap_ep_state_str(state));
+		return -EBADMSG;
+	}
+
+	if (meta_len > sizeof(ep->codec_cfg.meta)) {
+		return -ENOMEM;
+	}
+
+	if (ascs_cb != NULL && ascs_cb->metadata != NULL) {
+		err = ascs_cb->metadata(ep->stream, meta, meta_len, &rsp);
+	} else {
+		err = -EOPNOTSUPP;
+	}
+
+	if (err != 0) {
+		return err;
+	}
+
+	(void)memcpy(ep->codec_cfg.meta, meta, meta_len);
+
+	/* Set the state to the same state to trigger the notifications */
+	return ascs_ep_set_state(ep, ep->state);
+}
+
 static uint16_t get_max_ase_rsp_for_conn(struct bt_conn *conn)
 {
-	const uint16_t max_ntf_size = bt_audio_get_max_ntf_size(conn);
+	const int max_ntf_size = bt_att_get_max_notify_size(conn, BT_ATT_CHAN_OPT_NONE);
 	const size_t rsp_hdr_size = sizeof(struct bt_ascs_cp_rsp);
 
-	if (max_ntf_size > rsp_hdr_size) {
+	if (max_ntf_size > 0 && (size_t)max_ntf_size > rsp_hdr_size) {
 		return (max_ntf_size - rsp_hdr_size) / sizeof(struct bt_ascs_cp_ase_rsp);
 	}
 
@@ -1867,33 +2182,33 @@ static ssize_t ascs_config(struct bt_conn *conn, struct net_buf_simple *buf)
 
 	LOG_DBG("num_ases %u", req->num_ases);
 
-	for (uint8_t i = 0; i < req->num_ases; i++) {
+	for (uint8_t i = 0U; i < req->num_ases; i++) {
 		struct bt_ascs_ase *ase;
 		int err;
 
 		cfg = net_buf_simple_pull_mem(buf, sizeof(*cfg));
 		(void)net_buf_simple_pull(buf, cfg->cc_len);
 
-		LOG_DBG("ase 0x%02x cc_len %u", cfg->ase, cfg->cc_len);
+		LOG_DBG("ase_id 0x%02x cc_len %u", cfg->ase_id, cfg->cc_len);
 
-		if (!cfg->ase || cfg->ase > ASE_COUNT) {
-			LOG_WRN("Invalid ASE ID: %u", cfg->ase);
-			ascs_cp_rsp_add(cfg->ase, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
+		if (cfg->ase_id == 0U || cfg->ase_id > ASE_COUNT) {
+			LOG_WRN("Invalid ASE ID: %u", cfg->ase_id);
+			ascs_cp_rsp_add(conn, cfg->ase_id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
 					BT_BAP_ASCS_REASON_NONE);
 			continue;
 		}
 
-		ase = ase_find(conn, cfg->ase);
+		ase = ase_find(conn, cfg->ase_id);
 		if (ase != NULL) {
 			ase_config(ase, cfg);
 			continue;
 		}
 
-		ase = ase_new(conn, cfg->ase);
+		ase = ase_new(conn, cfg->ase_id);
 		if (!ase) {
-			ascs_cp_rsp_add(cfg->ase, BT_BAP_ASCS_RSP_CODE_NO_MEM,
+			ascs_cp_rsp_add(conn, cfg->ase_id, BT_BAP_ASCS_RSP_CODE_NO_MEM,
 					BT_BAP_ASCS_REASON_NONE);
-			LOG_WRN("No free ASE found for config ASE ID 0x%02x", cfg->ase);
+			LOG_WRN("No free ASE found for config ASE ID 0x%02x", cfg->ase_id);
 			continue;
 		}
 
@@ -1918,7 +2233,7 @@ int bt_ascs_foreach_ep(struct bt_conn *conn, bt_bap_ep_func_t func, void *user_d
 		return -EINVAL;
 	}
 
-	for (size_t i = 0; i < ARRAY_SIZE(ascs.ase_pool); i++) {
+	for (size_t i = 0U; i < ARRAY_SIZE(ascs.ase_pool); i++) {
 		struct bt_ascs_ase *ase = &ascs.ase_pool[i];
 
 		if (ase->conn == conn) {
@@ -1954,6 +2269,12 @@ static void ase_qos(struct bt_ascs_ase *ase, uint8_t cig_id, uint8_t cis_id,
 		return;
 	}
 
+	if (ase->has_pending_state) {
+		*rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED, BT_BAP_ASCS_REASON_NONE);
+		LOG_DBG("Rejecting due to ASE %p having a pending state change", ase);
+		return;
+	}
+
 	stream = ep->stream;
 	if (stream == NULL) {
 		LOG_ERR("NULL stream");
@@ -1979,8 +2300,8 @@ static void ase_qos(struct bt_ascs_ase *ase, uint8_t cig_id, uint8_t cis_id,
 		return;
 	}
 
-	if (unicast_server_cb != NULL && unicast_server_cb->qos != NULL) {
-		const int err = unicast_server_cb->qos(stream, qos, rsp);
+	if (ascs_cb != NULL && ascs_cb->qos != NULL) {
+		const int err = ascs_cb->qos(stream, qos, rsp);
 
 		if (err != 0) {
 			if (rsp->code == BT_BAP_ASCS_RSP_CODE_SUCCESS) {
@@ -2012,8 +2333,8 @@ static void ase_qos(struct bt_ascs_ase *ase, uint8_t cig_id, uint8_t cis_id,
 		}
 
 		if (bt_bap_iso_get_ep(false, iso, ep->dir) != NULL) {
-			LOG_ERR("iso %p already in use in dir %s",
-			       &iso->chan, bt_audio_dir_str(ep->dir));
+			LOG_ERR("iso %p already in use in dir %s", &iso->chan,
+				bt_audio_dir_to_str(ep->dir));
 			bt_bap_iso_unref(iso);
 			*rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_CONF_INVALID,
 					       BT_BAP_ASCS_REASON_CIS);
@@ -2085,7 +2406,7 @@ static ssize_t ascs_qos(struct bt_conn *conn, struct net_buf_simple *buf)
 
 	LOG_DBG("num_ases %u", req->num_ases);
 
-	for (uint8_t i = 0; i < req->num_ases; i++) {
+	for (uint8_t i = 0U; i < req->num_ases; i++) {
 		struct bt_bap_ascs_rsp rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
 							     BT_BAP_ASCS_REASON_NONE);
 		struct bt_bap_qos_cfg cqos;
@@ -2094,19 +2415,19 @@ static ssize_t ascs_qos(struct bt_conn *conn, struct net_buf_simple *buf)
 
 		qos = net_buf_simple_pull_mem(buf, sizeof(*qos));
 
-		LOG_DBG("ase 0x%02x", qos->ase);
+		LOG_DBG("ase_id 0x%02x", qos->ase_id);
 
-		if (!is_valid_ase_id(qos->ase)) {
-			ascs_cp_rsp_add(qos->ase, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
+		if (!is_valid_ase_id(qos->ase_id)) {
+			ascs_cp_rsp_add(conn, qos->ase_id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
 					BT_BAP_ASCS_REASON_NONE);
-			LOG_WRN("Unknown ase 0x%02x", qos->ase);
+			LOG_WRN("Unknown ase_id 0x%02x", qos->ase_id);
 			continue;
 		}
 
-		ase = ase_find(conn, qos->ase);
+		ase = ase_find(conn, qos->ase_id);
 		if (!ase) {
 			LOG_DBG("Invalid operation for idle ASE");
-			ascs_cp_rsp_add(qos->ase, BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
+			ascs_cp_rsp_add(conn, qos->ase_id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
 					BT_BAP_ASCS_REASON_NONE);
 			continue;
 		}
@@ -2120,7 +2441,7 @@ static ssize_t ascs_qos(struct bt_conn *conn, struct net_buf_simple *buf)
 		cqos.pd = sys_get_le24(qos->pd);
 
 		ase_qos(ase, qos->cig, qos->cis, &cqos, &rsp);
-		ascs_cp_rsp_add(qos->ase, rsp.code, rsp.reason);
+		ascs_cp_rsp_add(conn, qos->ase_id, rsp.code, rsp.reason);
 	}
 
 	return buf->size;
@@ -2205,7 +2526,7 @@ static bool ascs_parse_metadata(struct bt_data *data, void *user_data)
 		break;
 	}
 	case BT_AUDIO_METADATA_TYPE_PARENTAL_RATING:
-		if (data_len != 1) {
+		if (data_len != 1U) {
 			*result->rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_METADATA_INVALID,
 						       data_type);
 			result->err = -EBADMSG;
@@ -2227,7 +2548,7 @@ static bool ascs_parse_metadata(struct bt_data *data, void *user_data)
 	}
 	/* TODO: Consider rejecting BT_AUDIO_METADATA_TYPE_BROADCAST_IMMEDIATE type */
 	case BT_AUDIO_METADATA_TYPE_BROADCAST_IMMEDIATE:
-		if (data_len != 0) {
+		if (data_len != 0U) {
 			*result->rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_METADATA_INVALID,
 						       data_type);
 			result->err = -EBADMSG;
@@ -2300,8 +2621,15 @@ static void ase_metadata(struct bt_ascs_ase *ase, struct bt_ascs_metadata *meta)
 		break;
 	default:
 		LOG_WRN("Invalid operation in state: %s", bt_bap_ep_state_str(state));
-		ascs_cp_rsp_add(ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
 				BT_BAP_ASCS_REASON_NONE);
+		return;
+	}
+
+	if (ase->has_pending_state) {
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
+				BT_BAP_ASCS_REASON_NONE);
+		LOG_DBG("Rejecting due to ASE %p having a pending state change", ase);
 		return;
 	}
 
@@ -2312,8 +2640,8 @@ static void ase_metadata(struct bt_ascs_ase *ase, struct bt_ascs_metadata *meta)
 		LOG_DBG("Invalid metadata from client: %d", err);
 
 		/* rsp will be set by ascs_verify_metadata*/
-	} else if (unicast_server_cb != NULL && unicast_server_cb->metadata != NULL) {
-		err = unicast_server_cb->metadata(stream, meta->data, meta->len, &rsp);
+	} else if (ascs_cb != NULL && ascs_cb->metadata != NULL) {
+		err = ascs_cb->metadata(stream, meta->data, meta->len, &rsp);
 	} else {
 		err = -ENOTSUP;
 		rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
@@ -2329,7 +2657,7 @@ static void ase_metadata(struct bt_ascs_ase *ase, struct bt_ascs_metadata *meta)
 		}
 
 		LOG_ERR("Metadata failed: err %d, code %u, reason %u", err, rsp.code, rsp.reason);
-		ascs_cp_rsp_add(ASE_ID(ase), rsp.code, rsp.reason);
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), rsp.code, rsp.reason);
 		return;
 	}
 
@@ -2338,7 +2666,7 @@ static void ase_metadata(struct bt_ascs_ase *ase, struct bt_ascs_metadata *meta)
 
 	/* Set the state to the same state to trigger the notifications */
 	ascs_ep_set_state(ep, ep->state);
-	ascs_cp_rsp_success(ASE_ID(ase));
+	ascs_cp_rsp_success(ase);
 }
 
 static int ase_enable(struct bt_ascs_ase *ase, struct bt_ascs_metadata *meta)
@@ -2357,9 +2685,16 @@ static int ase_enable(struct bt_ascs_ase *ase, struct bt_ascs_metadata *meta)
 	if (ep->state != BT_BAP_EP_STATE_QOS_CONFIGURED) {
 		err = -EBADMSG;
 		LOG_WRN("Invalid operation in state: %s", bt_bap_ep_state_str(ep->state));
-		ascs_cp_rsp_add(ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
 				BT_BAP_ASCS_REASON_NONE);
 		return err;
+	}
+
+	if (ase->has_pending_state) {
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
+				BT_BAP_ASCS_REASON_NONE);
+		LOG_DBG("Rejecting due to ASE %p having a pending state change", ase);
+		return -EBUSY;
 	}
 
 	stream = ep->stream;
@@ -2369,8 +2704,8 @@ static int ase_enable(struct bt_ascs_ase *ase, struct bt_ascs_metadata *meta)
 		LOG_DBG("Invalid metadata from client: %d", err);
 
 		/* rsp will be set by ascs_verify_metadata*/
-	} else if (unicast_server_cb != NULL && unicast_server_cb->enable != NULL) {
-		err = unicast_server_cb->enable(stream, meta->data, meta->len, &rsp);
+	} else if (ascs_cb != NULL && ascs_cb->enable != NULL) {
+		err = ascs_cb->enable(stream, meta->data, meta->len, &rsp);
 	} else {
 		err = -ENOTSUP;
 		rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
@@ -2386,7 +2721,7 @@ static int ase_enable(struct bt_ascs_ase *ase, struct bt_ascs_metadata *meta)
 		}
 
 		LOG_ERR("Enable rejected: err %d, code %u, reason %u", err, rsp.code, rsp.reason);
-		ascs_cp_rsp_add(ASE_ID(ase), rsp.code, rsp.reason);
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), rsp.code, rsp.reason);
 
 		return -EFAULT;
 	}
@@ -2396,7 +2731,7 @@ static int ase_enable(struct bt_ascs_ase *ase, struct bt_ascs_metadata *meta)
 
 	ascs_ep_set_state(ep, BT_BAP_EP_STATE_ENABLING);
 
-	ascs_cp_rsp_success(ASE_ID(ase));
+	ascs_cp_rsp_success(ase);
 
 	return 0;
 }
@@ -2464,17 +2799,17 @@ static ssize_t ascs_enable(struct bt_conn *conn, struct net_buf_simple *buf)
 		meta = net_buf_simple_pull_mem(buf, sizeof(*meta));
 		(void)net_buf_simple_pull(buf, meta->len);
 
-		if (!is_valid_ase_id(meta->ase)) {
-			ascs_cp_rsp_add(meta->ase, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
+		if (!is_valid_ase_id(meta->ase_id)) {
+			ascs_cp_rsp_add(conn, meta->ase_id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
 					BT_BAP_ASCS_REASON_NONE);
-			LOG_WRN("Unknown ase 0x%02x", meta->ase);
+			LOG_WRN("Unknown ase_id 0x%02x", meta->ase_id);
 			continue;
 		}
 
-		ase = ase_find(conn, meta->ase);
+		ase = ase_find(conn, meta->ase_id);
 		if (!ase) {
-			LOG_DBG("Invalid operation for idle ase 0x%02x", meta->ase);
-			ascs_cp_rsp_add(meta->ase, BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
+			LOG_DBG("Invalid operation for idle ase_id 0x%02x", meta->ase_id);
+			ascs_cp_rsp_add(conn, meta->ase_id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
 					BT_BAP_ASCS_REASON_NONE);
 			continue;
 		}
@@ -2499,8 +2834,15 @@ static void ase_start(struct bt_ascs_ase *ase)
 	/* Valid for an ASE only if ASE_State field = 0x02 (QoS Configured) */
 	if (ep->state != BT_BAP_EP_STATE_ENABLING) {
 		LOG_WRN("Invalid operation in state: %s", bt_bap_ep_state_str(ep->state));
-		ascs_cp_rsp_add(ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
 				BT_BAP_ASCS_REASON_NONE);
+		return;
+	}
+
+	if (ase->has_pending_state) {
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
+				BT_BAP_ASCS_REASON_NONE);
+		LOG_DBG("Rejecting due to ASE %p having a pending state change", ase);
 		return;
 	}
 
@@ -2510,13 +2852,13 @@ static void ase_start(struct bt_ascs_ase *ase)
 		 */
 		LOG_WRN("Start failed: CIS not connected: %u",
 			ep->iso->chan.state);
-		ascs_cp_rsp_add(ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
 				BT_BAP_ASCS_REASON_NONE);
 		return;
 	}
 
-	if (unicast_server_cb != NULL && unicast_server_cb->start != NULL) {
-		err = unicast_server_cb->start(ep->stream, &rsp);
+	if (ascs_cb != NULL && ascs_cb->start != NULL) {
+		err = ascs_cb->start(ep->stream, &rsp);
 	} else {
 		err = -ENOTSUP;
 		rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
@@ -2532,7 +2874,7 @@ static void ase_start(struct bt_ascs_ase *ase)
 		}
 
 		LOG_ERR("Start failed: err %d, code %u, reason %u", err, rsp.code, rsp.reason);
-		ascs_cp_rsp_add(ASE_ID(ase), rsp.code, rsp.reason);
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), rsp.code, rsp.reason);
 
 		return;
 	}
@@ -2541,7 +2883,7 @@ static void ase_start(struct bt_ascs_ase *ase)
 
 	ascs_ep_set_state(ep, BT_BAP_EP_STATE_STREAMING);
 
-	ascs_cp_rsp_success(ASE_ID(ase));
+	ascs_cp_rsp_success(ase);
 }
 
 static bool is_valid_start_len(struct bt_conn *conn, struct net_buf_simple *buf)
@@ -2589,12 +2931,12 @@ static ssize_t ascs_start(struct bt_conn *conn, struct net_buf_simple *buf)
 
 		id = net_buf_simple_pull_u8(buf);
 
-		LOG_DBG("ase 0x%02x", id);
+		LOG_DBG("ase_id 0x%02x", id);
 
 		if (!is_valid_ase_id(id)) {
-			ascs_cp_rsp_add(id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
+			ascs_cp_rsp_add(conn, id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
 					BT_BAP_ASCS_REASON_NONE);
-			LOG_WRN("Unknown ase 0x%02x", id);
+			LOG_WRN("Unknown ase_id 0x%02x", id);
 			continue;
 		}
 
@@ -2606,7 +2948,7 @@ static ssize_t ascs_start(struct bt_conn *conn, struct net_buf_simple *buf)
 		 */
 		if (ASE_DIR(id) == BT_AUDIO_DIR_SINK) {
 			LOG_WRN("Start failed: invalid operation for Sink");
-			ascs_cp_rsp_add(id, BT_BAP_ASCS_RSP_CODE_INVALID_DIR,
+			ascs_cp_rsp_add(conn, id, BT_BAP_ASCS_RSP_CODE_INVALID_DIR,
 					BT_BAP_ASCS_REASON_NONE);
 			continue;
 		}
@@ -2614,7 +2956,7 @@ static ssize_t ascs_start(struct bt_conn *conn, struct net_buf_simple *buf)
 		ase = ase_find(conn, id);
 		if (!ase) {
 			LOG_DBG("Invalid operation for idle ASE");
-			ascs_cp_rsp_add(id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
+			ascs_cp_rsp_add(conn, id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
 					BT_BAP_ASCS_REASON_NONE);
 			continue;
 		}
@@ -2664,7 +3006,7 @@ static ssize_t ascs_disable(struct bt_conn *conn, struct net_buf_simple *buf)
 
 	LOG_DBG("num_ases %u", req->num_ases);
 
-	for (uint8_t i = 0; i < req->num_ases; i++) {
+	for (uint8_t i = 0U; i < req->num_ases; i++) {
 		struct bt_bap_ascs_rsp rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
 							     BT_BAP_ASCS_REASON_NONE);
 		struct bt_ascs_ase *ase;
@@ -2672,25 +3014,25 @@ static ssize_t ascs_disable(struct bt_conn *conn, struct net_buf_simple *buf)
 
 		id = net_buf_simple_pull_u8(buf);
 
-		LOG_DBG("ase 0x%02x", id);
+		LOG_DBG("ase_id 0x%02x", id);
 
 		if (!is_valid_ase_id(id)) {
-			ascs_cp_rsp_add(id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
+			ascs_cp_rsp_add(conn, id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
 					BT_BAP_ASCS_REASON_NONE);
-			LOG_WRN("Unknown ase 0x%02x", id);
+			LOG_WRN("Unknown ase_id 0x%02x", id);
 			continue;
 		}
 
 		ase = ase_find(conn, id);
 		if (!ase) {
 			LOG_DBG("Invalid operation for idle ASE");
-			ascs_cp_rsp_add(id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
+			ascs_cp_rsp_add(conn, id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
 					BT_BAP_ASCS_REASON_NONE);
 			continue;
 		}
 
 		ase_disable(ase, BT_HCI_ERR_REMOTE_USER_TERM_CONN, &rsp);
-		ascs_cp_rsp_add(id, rsp.code, rsp.reason);
+		ascs_cp_rsp_add(conn, id, rsp.code, rsp.reason);
 	}
 
 	return buf->size;
@@ -2710,14 +3052,21 @@ static void ase_stop(struct bt_ascs_ase *ase)
 
 	if (ep->state != BT_BAP_EP_STATE_DISABLING) {
 		LOG_WRN("Invalid operation in state: %s", bt_bap_ep_state_str(ep->state));
-		ascs_cp_rsp_add(ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
 				BT_BAP_ASCS_REASON_NONE);
 		return;
 	}
 
+	if (ase->has_pending_state) {
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
+				BT_BAP_ASCS_REASON_NONE);
+		LOG_DBG("Rejecting due to ASE %p having a pending state change", ase);
+		return;
+	}
+
 	stream = ep->stream;
-	if (unicast_server_cb != NULL && unicast_server_cb->stop != NULL) {
-		err = unicast_server_cb->stop(stream, &rsp);
+	if (ascs_cb != NULL && ascs_cb->stop != NULL) {
+		err = ascs_cb->stop(stream, &rsp);
 	} else {
 		err = -ENOTSUP;
 		rsp = BT_BAP_ASCS_RSP(BT_BAP_ASCS_RSP_CODE_UNSPECIFIED,
@@ -2733,7 +3082,7 @@ static void ase_stop(struct bt_ascs_ase *ase)
 		}
 
 		LOG_ERR("Stop failed: err %d, code %u, reason %u", err, rsp.code, rsp.reason);
-		ascs_cp_rsp_add(ASE_ID(ase), rsp.code, rsp.reason);
+		ascs_cp_rsp_add(ase->conn, ASE_ID(ase), rsp.code, rsp.reason);
 		return;
 	}
 
@@ -2751,15 +3100,13 @@ static void ase_stop(struct bt_ascs_ase *ase)
 
 	ascs_ep_set_state(ep, BT_BAP_EP_STATE_QOS_CONFIGURED);
 
-	ascs_cp_rsp_success(ASE_ID(ase));
+	ascs_cp_rsp_success(ase);
 }
 
 static bool is_valid_stop_len(struct bt_conn *conn, struct net_buf_simple *buf)
 {
 	const struct bt_ascs_stop_op *op;
 	struct net_buf_simple_state state;
-
-	ARG_UNUSED(conn);
 
 	net_buf_simple_save(buf, &state);
 
@@ -2769,8 +3116,7 @@ static bool is_valid_stop_len(struct bt_conn *conn, struct net_buf_simple *buf)
 	}
 
 	op = net_buf_simple_pull_mem(buf, sizeof(*op));
-	if (op->num_ases < 1U) {
-		LOG_WRN("Number_of_ASEs parameter value is less than 1");
+	if (!is_valid_num_ases(conn, op->num_ases)) {
 		return false;
 	}
 
@@ -2802,12 +3148,12 @@ static ssize_t ascs_stop(struct bt_conn *conn, struct net_buf_simple *buf)
 
 		id = net_buf_simple_pull_u8(buf);
 
-		LOG_DBG("ase 0x%02x", id);
+		LOG_DBG("ase_id 0x%02x", id);
 
 		if (!is_valid_ase_id(id)) {
-			ascs_cp_rsp_add(id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
+			ascs_cp_rsp_add(conn, id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
 					BT_BAP_ASCS_REASON_NONE);
-			LOG_WRN("Unknown ase 0x%02x", id);
+			LOG_WRN("Unknown ase_id 0x%02x", id);
 			continue;
 		}
 
@@ -2819,7 +3165,7 @@ static ssize_t ascs_stop(struct bt_conn *conn, struct net_buf_simple *buf)
 		 */
 		if (ASE_DIR(id) == BT_AUDIO_DIR_SINK) {
 			LOG_WRN("Stop failed: invalid operation for Sink");
-			ascs_cp_rsp_add(id, BT_BAP_ASCS_RSP_CODE_INVALID_DIR,
+			ascs_cp_rsp_add(conn, id, BT_BAP_ASCS_RSP_CODE_INVALID_DIR,
 					BT_BAP_ASCS_REASON_NONE);
 			continue;
 		}
@@ -2827,7 +3173,7 @@ static ssize_t ascs_stop(struct bt_conn *conn, struct net_buf_simple *buf)
 		ase = ase_find(conn, id);
 		if (!ase) {
 			LOG_DBG("Invalid operation for idle ASE");
-			ascs_cp_rsp_add(id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
+			ascs_cp_rsp_add(conn, id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
 					BT_BAP_ASCS_REASON_NONE);
 			continue;
 		}
@@ -2904,22 +3250,22 @@ static ssize_t ascs_metadata(struct bt_conn *conn, struct net_buf_simple *buf)
 		if (meta->len > CONFIG_BT_AUDIO_CODEC_CFG_MAX_METADATA_SIZE) {
 			LOG_DBG("Cannot store %u octets of metadata", meta->len);
 
-			ascs_cp_rsp_add(meta->ase, BT_BAP_ASCS_RSP_CODE_NO_MEM,
+			ascs_cp_rsp_add(conn, meta->ase_id, BT_BAP_ASCS_RSP_CODE_NO_MEM,
 					BT_BAP_ASCS_REASON_NONE);
 			continue;
 		}
 
-		if (!is_valid_ase_id(meta->ase)) {
-			ascs_cp_rsp_add(meta->ase, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
+		if (!is_valid_ase_id(meta->ase_id)) {
+			ascs_cp_rsp_add(conn, meta->ase_id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
 					BT_BAP_ASCS_REASON_NONE);
-			LOG_WRN("Unknown ase 0x%02x", meta->ase);
+			LOG_WRN("Unknown ase_id 0x%02x", meta->ase_id);
 			continue;
 		}
 
-		ase = ase_find(conn, meta->ase);
+		ase = ase_find(conn, meta->ase_id);
 		if (!ase) {
-			LOG_DBG("Invalid operation for idle ase 0x%02x", meta->ase);
-			ascs_cp_rsp_add(meta->ase, BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
+			LOG_DBG("Invalid operation for idle ase_id 0x%02x", meta->ase_id);
+			ascs_cp_rsp_add(conn, meta->ase_id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
 					BT_BAP_ASCS_REASON_NONE);
 			continue;
 		}
@@ -2977,37 +3323,55 @@ static ssize_t ascs_release(struct bt_conn *conn, struct net_buf_simple *buf)
 
 		id = net_buf_simple_pull_u8(buf);
 
-		LOG_DBG("ase 0x%02x", id);
+		LOG_DBG("ase_id 0x%02x", id);
 
 		if (!is_valid_ase_id(id)) {
-			ascs_cp_rsp_add(id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
+			ascs_cp_rsp_add(conn, id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE,
 					BT_BAP_ASCS_REASON_NONE);
-			LOG_WRN("Unknown ase 0x%02x", id);
+			LOG_WRN("Unknown ase_id 0x%02x", id);
 			continue;
 		}
 
 		ase = ase_find(conn, id);
 		if (!ase) {
 			LOG_DBG("Invalid operation for idle ASE");
-			ascs_cp_rsp_add(id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
+			ascs_cp_rsp_add(conn, id, BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE,
 					BT_BAP_ASCS_REASON_NONE);
 			continue;
 		}
 
 		ase_release(ase, BT_HCI_ERR_REMOTE_USER_TERM_CONN, &rsp);
-		ascs_cp_rsp_add(id, rsp.code, rsp.reason);
+		ascs_cp_rsp_add(conn, id, rsp.code, rsp.reason);
 	}
 
 	return buf->size;
+}
+
+static void control_point_respond(struct ascs_client *client)
+{
+	__maybe_unused int err;
+
+	client->rsp_pending = true;
+	client->rsp_building = false;
+
+	err = k_work_reschedule(&client->notify_work, K_NO_WAIT);
+	__ASSERT(err >= 0, "Failed to schedule notify_work: %d", err);
 }
 
 static ssize_t ascs_cp_write(struct bt_conn *conn,
 			     const struct bt_gatt_attr *attr, const void *data,
 			     uint16_t len, uint16_t offset, uint8_t flags)
 {
+	struct ascs_client *client = client_from_conn(conn);
 	const struct bt_ascs_ase_cp *req;
 	struct net_buf_simple buf;
 	ssize_t ret;
+
+	if (client == NULL) {
+		LOG_ERR("Failed to get client for conn %p with addr %s", conn,
+			bt_conn_dst_str(conn));
+		return BT_GATT_ERR(BT_ATT_ERR_UNLIKELY);
+	}
 
 	if (flags & BT_GATT_WRITE_FLAG_PREPARE) {
 		/* Return 0 to allow long writes */
@@ -3029,7 +3393,13 @@ static ssize_t ascs_cp_write(struct bt_conn *conn,
 	LOG_DBG("conn %p attr %p buf %p len %u op %s (0x%02x)",
 		(void *)conn, attr, data, len, bt_ascs_op_str(req->op), req->op);
 
-	ascs_cp_rsp_init(req->op);
+	if (client->rsp_pending) {
+		LOG_WRN("Already processing control point operation from conn %p", conn);
+		return BT_GATT_ERR(BT_ATT_ERR_INSUFFICIENT_RESOURCES);
+	}
+
+	client->rsp_building = true;
+	ascs_cp_rsp_init(&client->cp_rsp_buf, req->op);
 
 	switch (req->op) {
 	case BT_ASCS_CONFIG_OP:
@@ -3057,19 +3427,19 @@ static ssize_t ascs_cp_write(struct bt_conn *conn,
 		ret = ascs_release(conn, &buf);
 		break;
 	default:
-		ascs_cp_rsp_add(BT_ASCS_ASE_ID_NONE, BT_BAP_ASCS_RSP_CODE_NOT_SUPPORTED,
+		ascs_cp_rsp_add(conn, BT_ASCS_ASE_ID_NONE, BT_BAP_ASCS_RSP_CODE_NOT_SUPPORTED,
 				BT_BAP_ASCS_REASON_NONE);
 		LOG_DBG("Unknown opcode");
 		goto respond;
 	}
 
 	if (ret == BT_GATT_ERR(BT_ATT_ERR_INVALID_ATTRIBUTE_LEN)) {
-		ascs_cp_rsp_add(BT_ASCS_ASE_ID_NONE, BT_BAP_ASCS_RSP_CODE_INVALID_LENGTH,
+		ascs_cp_rsp_add(conn, BT_ASCS_ASE_ID_NONE, BT_BAP_ASCS_RSP_CODE_INVALID_LENGTH,
 				BT_BAP_ASCS_REASON_NONE);
 	}
 
 respond:
-	control_point_notify(conn, cp_rsp_buf.data, cp_rsp_buf.len);
+	control_point_respond(client);
 
 	return len;
 }
@@ -3151,7 +3521,7 @@ static void configure_ase_char(uint8_t snk_cnt, uint8_t src_cnt)
 		size_t new_src_start_idx = src_start_idx - (snk_ases_to_rem *
 							    ASCS_ASE_CHAR_ATTR_COUNT);
 
-		for (size_t i = 0; i < src_cnt * ASCS_ASE_CHAR_ATTR_COUNT; i++) {
+		for (size_t i = 0U; i < src_cnt * ASCS_ASE_CHAR_ATTR_COUNT; i++) {
 			ascs_svc.attrs[new_src_start_idx + i] = ascs_svc.attrs[src_start_idx + i];
 		}
 
@@ -3159,9 +3529,22 @@ static void configure_ase_char(uint8_t snk_cnt, uint8_t src_cnt)
 	}
 }
 
-int bt_ascs_register(uint8_t snk_cnt, uint8_t src_cnt)
+static struct bt_iso_server iso_server = {
+	.accept = ascs_iso_accept,
+};
+
+static const struct bt_gatt_attr ascs_attrs_backup[] = BT_ASCS_SERVICE_DEFINITION();
+BUILD_ASSERT(sizeof(ascs_attrs_backup) == sizeof(ascs_attrs));
+
+int bt_ascs_register(const struct bt_ascs_register_param *param)
 {
 	int err = 0;
+
+	if (param == NULL) {
+		LOG_DBG("param is NULL");
+
+		return -EINVAL;
+	}
 
 	if (ascs.registered) {
 		LOG_DBG("ASCS already registered");
@@ -3169,83 +3552,69 @@ int bt_ascs_register(uint8_t snk_cnt, uint8_t src_cnt)
 		return -EALREADY;
 	}
 
-	if (snk_cnt > CONFIG_BT_ASCS_MAX_ASE_SNK_COUNT ||
-	    src_cnt > CONFIG_BT_ASCS_MAX_ASE_SRC_COUNT) {
+	if (param->snk_cnt > CONFIG_BT_ASCS_MAX_ASE_SNK_COUNT ||
+	    param->src_cnt > CONFIG_BT_ASCS_MAX_ASE_SRC_COUNT) {
 		LOG_DBG("Provided ASE count above maximum");
 
 		return -EINVAL;
 	}
 
 	/* At least one ASE has been registered */
-	if (snk_cnt == 0 && src_cnt == 0) {
+	if (param->snk_cnt == 0U && param->src_cnt == 0U) {
 		LOG_DBG("Can't register ASCS with zero ASEs");
 
 		return -EINVAL;
 	}
 
-	configure_ase_char(snk_cnt, src_cnt);
+	err = bt_iso_server_register(&iso_server);
+	if (err != 0) {
+		__ASSERT(err == -EADDRINUSE || err == -ENOTSUP,
+			 "Unexpected bt_iso_server_register error: %d", err);
+
+		LOG_DBG("Failed to register ISO server %d", err);
+
+		return err;
+	}
+
+	configure_ase_char(param->snk_cnt, param->src_cnt);
+
+	ARRAY_FOR_EACH_PTR(ascs.clients, client) {
+		net_buf_simple_init_with_data(&client->cp_rsp_buf, client->_cp_rsp_data,
+					      sizeof(client->_cp_rsp_data));
+		net_buf_simple_reset(&client->cp_rsp_buf);
+		client->rsp_pending = false;
+
+		k_work_init_delayable(&client->notify_work, notify_work_handler);
+	}
 
 	err = bt_gatt_service_register(&ascs_svc);
 	if (err != 0) {
+		__maybe_unused int unregister_err;
+
+		__ASSERT(err == -EINVAL, "Unexpected bt_gatt_service_register error: %d", err);
+
 		LOG_DBG("Failed to register ASCS in gatt DB");
 
+		unregister_err = bt_iso_server_unregister(&iso_server);
+		__ASSERT_NO_MSG(unregister_err == 0);
+
+		(void)memcpy(ascs_attrs, ascs_attrs_backup, sizeof(ascs_attrs_backup));
+
 		return err;
 	}
 
+	ascs_cb = param->cb;
 	ascs.registered = true;
-
-	return err;
-}
-
-static int control_point_notify(struct bt_conn *conn, const void *data, uint16_t len)
-{
-	return bt_gatt_notify_uuid(conn, BT_UUID_ASCS_ASE_CP, ascs_svc.attrs, data, len);
-}
-
-static struct bt_iso_server iso_server = {
-	.accept = ascs_iso_accept,
-};
-
-int bt_ascs_init(const struct bt_bap_unicast_server_cb *cb)
-{
-	int err;
-
-	if (!ascs.registered) {
-		return -ENOTSUP;
-	}
-
-	if (unicast_server_cb != NULL) {
-		return -EALREADY;
-	}
-
-	err = bt_iso_server_register(&iso_server);
-	if (err != 0) {
-		LOG_ERR("Failed to register ISO server %d", err);
-		return err;
-	}
-
-	unicast_server_cb = cb;
 
 	return 0;
 }
 
-void bt_ascs_cleanup(void)
+static int control_point_notify(struct ascs_client *client)
 {
-	for (size_t i = 0; i < ARRAY_SIZE(ascs.ase_pool); i++) {
-		struct bt_ascs_ase *ase = &ascs.ase_pool[i];
-
-		if (ase->conn != NULL) {
-			bt_ascs_release_ase(&ase->ep);
-		}
-	}
-	if (unicast_server_cb != NULL) {
-		bt_iso_server_unregister(&iso_server);
-		unicast_server_cb = NULL;
-	}
+	return bt_gatt_notify_uuid(client->conn, BT_UUID_ASCS_ASE_CP, ascs_svc.attrs,
+				   client->cp_rsp_buf.data, client->cp_rsp_buf.len);
 }
 
-static const struct bt_gatt_attr ascs_attrs_backup[] = BT_ASCS_SERVICE_DEFINITION();
-BUILD_ASSERT(sizeof(ascs_attrs_backup) == sizeof(ascs_attrs));
 int bt_ascs_unregister(void)
 {
 	int err;
@@ -3255,28 +3624,38 @@ int bt_ascs_unregister(void)
 		return -EALREADY;
 	}
 
-	for (size_t i = 0; i < ARRAY_SIZE(ascs.ase_pool); i++) {
-		if (ascs.ase_pool[i].ep.state != BT_BAP_EP_STATE_IDLE) {
-			LOG_DBG("[%zu] ase %p not in idle state: %s", i, &ascs.ase_pool[i].ep,
-				bt_bap_ep_state_str(ascs.ase_pool[i].ep.state));
-			return -EBUSY;
-		}
-	}
-
+	/* Unregister the GATT service first to prevent any GATT operations while cleaning up */
 	err = bt_gatt_service_unregister(&ascs_svc);
-	/* If unregistration was successful, make sure to reset ascs_attrs so it can be used for
-	 * new registrations
-	 */
 	if (err != 0) {
-		LOG_DBG("Failed to unregister ASCS");
+		__ASSERT(err == -ENOENT, "Unexpected bt_gatt_service_unregister error: %d", err);
+
+		LOG_DBG("Failed to unregister ASCS: %d", err);
+
 		return err;
 	}
 
+	ARRAY_FOR_EACH_PTR(ascs.clients, client) {
+		struct k_work_sync sync;
+
+		(void)k_work_cancel_delayable_sync(&client->notify_work, &sync);
+
+		__ASSERT(!k_work_delayable_is_pending(&client->notify_work),
+			 "client %p still has pending notify_work", client);
+	}
+
+	ARRAY_FOR_EACH_PTR(ascs.ase_pool, ase) {
+		force_ase_release(ase, BT_HCI_ERR_LOCALHOST_TERM_CONN);
+	}
+
+	err = bt_iso_server_unregister(&iso_server);
+	__ASSERT_NO_MSG(err == 0);
+
 	(void)memcpy(ascs_attrs, ascs_attrs_backup, sizeof(ascs_attrs_backup));
 	ascs_svc.attr_count = ARRAY_SIZE(ascs_attrs);
+	ascs_cb = NULL;
 	ascs.registered = false;
 
-	return err;
+	return 0;
 }
 
 struct bt_conn *bt_ascs_ep_get_conn(const struct bt_bap_ep *ep)
@@ -3291,4 +3670,3 @@ struct bt_conn *bt_ascs_ep_get_conn(const struct bt_bap_ep *ep)
 
 	return bt_conn_ref(ase->conn);
 }
-#endif /* BT_BAP_UNICAST_SERVER */

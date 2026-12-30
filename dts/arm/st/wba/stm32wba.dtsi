@@ -5,15 +5,16 @@
  */
 
 #include <arm/armv8-m.dtsi>
-#include <zephyr/dt-bindings/memory-attr/memory-attr-arm.h>
+#include <zephyr/dt-bindings/adc/adc.h>
 #include <zephyr/dt-bindings/clock/stm32wba_clock.h>
-#include <zephyr/dt-bindings/reset/stm32wba_reset.h>
+#include <zephyr/dt-bindings/dma/stm32_dma.h>
 #include <zephyr/dt-bindings/gpio/gpio.h>
 #include <zephyr/dt-bindings/i2c/i2c.h>
-#include <zephyr/dt-bindings/pwm/pwm.h>
-#include <zephyr/dt-bindings/adc/adc.h>
-#include <zephyr/dt-bindings/dma/stm32_dma.h>
+#include <zephyr/dt-bindings/memory-attr/memory-attr-arm.h>
 #include <zephyr/dt-bindings/power/stm32_pwr.h>
+#include <zephyr/dt-bindings/pwm/pwm.h>
+#include <zephyr/dt-bindings/reset/stm32wba_reset.h>
+#include <zephyr/dt-bindings/sensor/qdec_stm32.h>
 #include <freq.h>
 #include <mem.h>
 
@@ -77,6 +78,7 @@
 			reg = <0>;
 			/* Do not add &standby here since CONFIG_PM_S2RAM is disabled by default */
 			cpu-power-states = <&stop0 &stop1>;
+			i-cache-line-size = <16>;
 			#address-cells = <1>;
 			#size-cells = <1>;
 
@@ -243,58 +245,63 @@
 		pwr: power@46020800 {
 			compatible = "st,stm32wba-pwr", "st,stm32-pwr";
 			reg = <0x46020800 0x400>;
-			wkup-pins-nb = <8>;
-			wkup-pin-srcs = <2>;
-			wkup-pins-pol;
-			#address-cells = <1>;
-			#size-cells = <0>;
-			status = "disabled";
 
-			wkup-pin@1 {
-				reg = <0x1>;
-				wkup-gpios = <&gpioa 0 STM32_PWR_WKUP_EVT_SRC_0>,
-					     <&gpiob 2 STM32_PWR_WKUP_EVT_SRC_1>;
-			};
+			wakeup-controller {
+				compatible = "st,stm32-pwr-wkupctrl";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
 
-			wkup-pin@2 {
-				reg = <0x2>;
-				wkup-gpios = <&gpioc 13 STM32_PWR_WKUP_EVT_SRC_1>;
-			};
+				st,max-wkup-line-idx = <8>;
+				st,has-multi-source-lines;
+				st,has-pwr-full-pupd;
 
-			wkup-pin@3 {
-				reg = <0x3>;
-				wkup-gpios = <&gpioa 1 STM32_PWR_WKUP_EVT_SRC_1>,
-					     <&gpiob 6 STM32_PWR_WKUP_EVT_SRC_2>;
-			};
+				wkup@1 {
+					reg = <0x1>;
+					wkup-gpios = <&gpioa 0 STM32_PWR_WKUP_EVT_SRC_0>,
+						     <&gpiob 2 STM32_PWR_WKUP_EVT_SRC_1>;
+				};
 
-			wkup-pin@4 {
-				reg = <0x4>;
-				wkup-gpios = <&gpioa 2 STM32_PWR_WKUP_EVT_SRC_0>,
-					     <&gpiob 1 STM32_PWR_WKUP_EVT_SRC_1>;
-			};
+				wkup@2 {
+					reg = <0x2>;
+					wkup-gpios = <&gpioc 13 STM32_PWR_WKUP_EVT_SRC_1>;
+				};
 
-			wkup-pin@5 {
-				reg = <0x5>;
-				wkup-gpios = <&gpioa 3 STM32_PWR_WKUP_EVT_SRC_1>,
-					     <&gpiob 7 STM32_PWR_WKUP_EVT_SRC_2>;
-			};
+				wkup@3 {
+					reg = <0x3>;
+					wkup-gpios = <&gpioa 1 STM32_PWR_WKUP_EVT_SRC_1>,
+						     <&gpiob 6 STM32_PWR_WKUP_EVT_SRC_2>;
+				};
 
-			wkup-pin@6 {
-				reg = <0x6>;
-				wkup-gpios = <&gpioa 12 STM32_PWR_WKUP_EVT_SRC_0>,
-					     <&gpioa 5 STM32_PWR_WKUP_EVT_SRC_1>;
-			};
+				wkup@4 {
+					reg = <0x4>;
+					wkup-gpios = <&gpioa 2 STM32_PWR_WKUP_EVT_SRC_0>,
+						     <&gpiob 1 STM32_PWR_WKUP_EVT_SRC_1>;
+				};
 
-			wkup-pin@7 {
-				reg = <0x7>;
-				wkup-gpios = <&gpiob 14 STM32_PWR_WKUP_EVT_SRC_0>,
-					     <&gpioa 6 STM32_PWR_WKUP_EVT_SRC_1>;
-			};
+				wkup@5 {
+					reg = <0x5>;
+					wkup-gpios = <&gpioa 3 STM32_PWR_WKUP_EVT_SRC_1>,
+						     <&gpiob 7 STM32_PWR_WKUP_EVT_SRC_2>;
+				};
 
-			wkup-pin@8 {
-				reg = <0x8>;
-				wkup-gpios = <&gpioa 7 STM32_PWR_WKUP_EVT_SRC_1>,
-					     <&gpiob 9 STM32_PWR_WKUP_EVT_SRC_2>;
+				wkup@6 {
+					reg = <0x6>;
+					wkup-gpios = <&gpioa 12 STM32_PWR_WKUP_EVT_SRC_0>,
+						     <&gpioa 5 STM32_PWR_WKUP_EVT_SRC_1>;
+				};
+
+				wkup@7 {
+					reg = <0x7>;
+					wkup-gpios = <&gpiob 14 STM32_PWR_WKUP_EVT_SRC_0>,
+						     <&gpioa 6 STM32_PWR_WKUP_EVT_SRC_1>;
+				};
+
+				wkup@8 {
+					reg = <0x8>;
+					wkup-gpios = <&gpioa 7 STM32_PWR_WKUP_EVT_SRC_1>,
+						     <&gpiob 9 STM32_PWR_WKUP_EVT_SRC_2>;
+				};
 			};
 		};
 
@@ -325,6 +332,7 @@
 			#address-cells = <1>;
 			#size-cells = <1>;
 			reg = <0x42020000 0x2000>;
+			ranges;
 
 			gpioa: gpio@42020000 {
 				compatible = "st,stm32-gpio";
@@ -451,6 +459,12 @@
 				status = "disabled";
 				#pwm-cells = <3>;
 			};
+
+			qdec {
+				compatible = "st,stm32-qdec";
+				st,input-filter-level = <NO_FILTER>;
+				status = "disabled";
+			};
 		};
 
 		timers16: timers@40014400 {
@@ -497,26 +511,34 @@
 			};
 		};
 
-		adc4: adc@46021000 {
+		adc4_common: adc@46021000 {
 			compatible = "st,stm32-adc";
+			#address-cells = <1>;
+			#size-cells = <1>;
 			reg = <0x46021000 0x400>;
+			ranges;
 			clocks = <&rcc STM32_CLOCK(AHB4, 5)>,
 				 <&rcc STM32_SRC_HCLK1 ADC_SEL(0)>;
 			clock-names = "adcx", "adc_ker";
-			interrupts = <65 0>;
-			#io-channel-cells = <1>;
+			st,adc-clock-source = "ASYNC";
 			st,adc-resolutions = <12 10 8 6>;
 			sampling-times = <2 4 8 13 20 40 80 815>;
 			num-sampling-time-common-channels = <2>;
-			st,adc-clock-source = "ASYNC";
 			st,adc-sequencer = "fixed";
 			st,adc-oversampler = "minimal";
 			st,adc-internal-regulator = "startup-hw-status";
 			status = "disabled";
+
+			adc4: adc@46021000 {
+				reg = <0x46021000 0x100>;
+				interrupts = <65 0>;
+				#io-channel-cells = <1>;
+				status = "disabled";
+			};
 		};
 
 		lptim1: timers@46004400 {
-			compatible = "st,stm32-lptim";
+			compatible = "st,stm32u5-lptim", "st,stm32-lptim";
 			#address-cells = <1>;
 			#size-cells = <0>;
 			reg = <0x46004400 0x400>;
@@ -528,7 +550,7 @@
 		};
 
 		lptim2: timers@40009400 {
-			compatible = "st,stm32-lptim";
+			compatible = "st,stm32u5-lptim", "st,stm32-lptim";
 			#address-cells = <1>;
 			#size-cells = <0>;
 			reg = <0x40009400 0x400>;
@@ -536,6 +558,33 @@
 			resets = <&rctl STM32_RESET(APB1H, 5)>;
 			interrupts = <50 0>;
 			interrupt-names = "wakeup";
+			status = "disabled";
+		};
+
+		aes: crypto@420c0000 {
+			compatible = "st,stm32-aes";
+			reg = <0x420c0000 0x400>;
+			clocks = <&rcc STM32_CLOCK(AHB2, 16)>;
+			resets = <&rctl STM32_RESET(AHB2, 16)>;
+			interrupts = <58 0>;
+			status = "disabled";
+		};
+
+		hash: crypto@420c0400 {
+			compatible = "st,stm32-hash";
+			reg = <0x420c0400 0x400>;
+			clocks = <&rcc STM32_CLOCK(AHB2, 17)>;
+			resets = <&rctl STM32_RESET(AHB2, 17)>;
+			interrupts = <61 0>;
+			status = "disabled";
+		};
+
+		pka: pka@420c2000 {
+			compatible = "st,stm32wba-pka";
+			reg = <0x420c2000 0x400>;
+			clocks = <&rcc STM32_CLOCK(AHB2, 21)>;
+			resets = <&rctl STM32_RESET(AHB2, 21)>;
+			interrupts = <62 0>;
 			status = "disabled";
 		};
 
@@ -557,6 +606,23 @@
 			resets = <&rctl STM32_RESET(AHB1, 12)>;
 			status = "disabled";
 		};
+
+		radio: radio@48020000 {
+			compatible = "st,stm32wba-radio";
+			reg = <0x48020000 DT_SIZE_K(4)>;
+
+			interrupt-names = "radio";
+
+			bt_hci_wba: bluetooth {
+				compatible = "st,hci-stm32wba";
+				status = "disabled";
+			};
+
+			ieee802154: ieee802154 {
+				compatible = "st,stm32wba-ieee802154";
+				status = "disabled";
+			};
+		};
 	};
 
 	die_temp: dietemp {
@@ -567,20 +633,6 @@
 		ts-cal2-temp = <130>;
 		ts-cal-vrefanalog = <3000>;
 		io-channels = <&adc4 13>;
-		status = "disabled";
-	};
-
-	bt_hci_wba: bt_hci_wba {
-		compatible = "st,hci-stm32wba";
-		interrupt-parent = <&nvic>;
-		interrupt-names = "radio";
-		status = "okay";
-	};
-
-	ieee802154: ieee802154 {
-		compatible = "st,stm32wba-ieee802154";
-		interrupt-parent = <&nvic>;
-		interrupt-names = "radio";
 		status = "disabled";
 	};
 

@@ -13,13 +13,6 @@
 #include <zephyr/arch/riscv/irq.h>
 #include "asm_macros.inc"
 
-#ifdef CONFIG_RISCV_S_MODE
-/* mcounteren bits */
-#define MCOUNTEREN_CY  BIT(0)  /* cycle counter */
-#define MCOUNTEREN_TM  BIT(1)  /* time counter */
-#define MCOUNTEREN_IR  BIT(2)  /* instret counter */
-#endif
-
 /* exports */
 GTEXT(__initialize)
 GTEXT(__reset)
@@ -29,7 +22,7 @@ GTEXT(z_prep_c)
 GDATA(riscv_cpu_wake_flag)
 GDATA(riscv_cpu_sp)
 GTEXT(arch_secondary_cpu_init)
-#ifdef CONFIG_RISCV_S_MODE
+#ifdef CONFIG_RISCV_S_MODE_INTERNAL_SBI
 GTEXT(__m_mode_sbi_handler)
 #endif
 
@@ -45,12 +38,49 @@ SECTION_FUNC(reset, __reset)
 
 /* use ABI name of registers for the sake of simplicity */
 
+#ifdef CONFIG_THREAD_LOCAL_STORAGE
+/*
+ * Allocate a TLS area on the current stack, initialize it via
+ * arch_riscv_early_tls_stack_update(), set tp to point to it.
+ */
+.macro riscv_tls_init_early
+	/* Save s0/s1, else they get clobbered */
+	addi sp, sp, -16
+	sr s0, 0(sp)
+	sr s1, 8(sp)
+	mv s0, sp
+
+	call z_tls_data_size_asm
+	beqz a0, tls_skip\@
+	mv s1, a0
+	sub sp, sp, a0
+
+	mv a0, s0	/* arg0: stack_top */
+	mv a1, s1	/* arg1: tls_size  */
+	call arch_riscv_early_tls_stack_update
+tls_skip\@:
+	/* Restore s0/s1. sp intentionally stays below the TLS area so the
+	 * runtime stack grows away from it. The 16-byte save frame above
+	 * sp is abandoned.
+	 */
+	lr s1, 8(s0)
+	lr s0, 0(s0)
+.endm
+#endif /* CONFIG_THREAD_LOCAL_STORAGE */
+
 /*
  * Remainder of asm-land initialization code before we can jump into
  * the C domain
  */
 SECTION_FUNC(TEXT, __initialize)
+#ifndef CONFIG_RISCV_S_MODE_EXTERNAL_SBI
+	/*
+	 * When entered directly in S-mode by an external bootloader/SBI, a0
+	 * already holds the hart id per the RISC-V S-mode boot protocol
+	 * (a0=hartid, a1=dtb), and mhartid would trap, so only read it here.
+	 */
 	csrr a0, mhartid
+#endif /* CONFIG_RISCV_S_MODE_EXTERNAL_SBI */
 	li t0, CONFIG_RV_BOOT_HART
 	beq a0, t0, boot_first_core
 	j boot_secondary_core
@@ -62,7 +92,11 @@ boot_first_core:
 	 * Enable floating-point.
 	 */
 	li t0, MSTATUS_FS_INIT
+#ifdef CONFIG_RISCV_S_MODE_EXTERNAL_SBI
+	csrs sstatus, t0
+#else
 	csrs mstatus, t0
+#endif /* CONFIG_RISCV_S_MODE_EXTERNAL_SBI */
 
 	/*
 	 * Floating-point rounding mode set to IEEE-754 default, and clear
@@ -94,7 +128,18 @@ aa_loop:
 	li t0, __z_interrupt_stack_SIZEOF
 	add sp, sp, t0
 
-#ifdef CONFIG_RISCV_SMRNMI_ENABLE_NMI_DELIVERY
+#ifdef CONFIG_THREAD_LOCAL_STORAGE
+	/*
+	 * Initialize TLS before the first C function call. The compiler inserts
+	 * stack canary checks into C functions, and the canary value is read from
+	 * a TLS variable via tp. Without this early init, tp is not set up and
+	 * any C function called during early boot (e.g. z_prep_c) would read the
+	 * canary from an arbitrary memory location.
+	 */
+	riscv_tls_init_early
+#endif
+
+#if defined(CONFIG_RISCV_SMRNMI_ENABLE_NMI_DELIVERY) && !defined(CONFIG_RISCV_S_MODE_EXTERNAL_SBI)
 	csrs CSR_MNSTATUS, MNSTATUS_NMIE
 #endif
 
@@ -103,6 +148,7 @@ aa_loop:
 #endif
 
 #ifdef CONFIG_RISCV_S_MODE
+#ifdef CONFIG_RISCV_S_MODE_INTERNAL_SBI
 	/* Set M-mode trap vector to our SBI handler */
 	la t0, __m_mode_sbi_handler
 	csrw mtvec, t0
@@ -132,8 +178,14 @@ aa_loop:
 	csrw mscratch, t0
 
 	/* Allow S-mode to read cycle, time and instret counters */
-	li t0, (MCOUNTEREN_CY | MCOUNTEREN_TM | MCOUNTEREN_IR)
+	li t0, (COUNTEREN_CY | COUNTEREN_TM | COUNTEREN_IR)
 	csrw mcounteren, t0
+
+#ifdef CONFIG_RISCV_ISA_EXT_ZKR
+	/* Allow S-mode to access the Zkr seed CSR */
+	li t0, MSECCFG_SSEED
+	csrs CSR_MSECCFG, t0
+#endif /* CONFIG_RISCV_ISA_EXT_ZKR */
 
 	/* Enable M-mode timer interrupt so MTIP fires and is forwarded to S-mode as STIP */
 	li t0, MIP_MTIP
@@ -147,6 +199,7 @@ aa_loop:
 	la t0, s_mode_entry
 	csrw mepc, t0
 	mret
+#endif /* CONFIG_RISCV_S_MODE_INTERNAL_SBI */
 
 s_mode_entry:
 #endif /* CONFIG_RISCV_S_MODE */
@@ -173,6 +226,13 @@ wait_secondary_wake_flag:
 	/* Set up stack */
 	la t0, riscv_cpu_sp
 	lr sp, 0(t0)
+
+#ifdef CONFIG_THREAD_LOCAL_STORAGE
+	/* Initialize tp early so TLS-based stack canaries work on secondary CPUs */
+	mv s2, a0		/* save hartid across TLS init calls */
+	riscv_tls_init_early
+	mv a0, s2		/* restore hartid */
+#endif
 
 	la t0, riscv_cpu_boot_flag
 	li t1, 1

@@ -8,8 +8,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#ifndef ZEPHYR_INCLUDE_BLUETOOTH_AUDIO_BAP_
-#define ZEPHYR_INCLUDE_BLUETOOTH_AUDIO_BAP_
+#ifndef ZEPHYR_INCLUDE_BLUETOOTH_AUDIO_BAP_H_
+#define ZEPHYR_INCLUDE_BLUETOOTH_AUDIO_BAP_H_
 
 /**
  * @brief Bluetooth Basic Audio Profile (BAP)
@@ -29,11 +29,13 @@
 #include <stdint.h>
 
 #include <zephyr/autoconf.h>
-#include <zephyr/bluetooth/assigned_numbers.h>
-#include <zephyr/bluetooth/audio/audio.h>
 #include <zephyr/bluetooth/addr.h>
+#include <zephyr/bluetooth/assigned_numbers.h>
+#include <zephyr/bluetooth/audio/ascs.h>
+#include <zephyr/bluetooth/audio/audio.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/data.h>
 #include <zephyr/bluetooth/gap.h>
 #include <zephyr/bluetooth/iso.h>
 #include <zephyr/bluetooth/uuid.h>
@@ -106,7 +108,7 @@ extern "C" {
 /**
  * @brief Recommended connection parameters for coexistence of ACL and ISO
  *
- * Defined by Table 8.3 in BAP 1.0.2
+ * Defined by Table 8.4 in BAP 1.0.2
  */
 #define BT_BAP_CONN_PARAM_RELAXED                                                                  \
 	BT_LE_CONN_PARAM(BT_GAP_MS_TO_CONN_INTERVAL(50), BT_GAP_MS_TO_CONN_INTERVAL(70), 0,        \
@@ -199,11 +201,11 @@ enum bt_bap_qos_cfg_framing {
 /** @brief QoS Preferred PHY */
 enum {
 	/** LE 1M PHY */
-	BT_BAP_QOS_CFG_1M = BIT(0),
+	BT_BAP_QOS_CFG_1M = BIT(0U),
 	/** LE 2M PHY */
-	BT_BAP_QOS_CFG_2M = BIT(1),
+	BT_BAP_QOS_CFG_2M = BIT(1U),
 	/** LE Coded PHY */
-	BT_BAP_QOS_CFG_CODED = BIT(2),
+	BT_BAP_QOS_CFG_CODED = BIT(2U),
 };
 
 /**
@@ -330,94 +332,6 @@ struct bt_bap_qos_cfg {
 	};
 };
 
-/**
- * @brief Helper to declare elements of @ref bt_bap_qos_cfg_pref
- *
- * @param _unframed_supported Unframed PDUs supported
- * @param _phy Preferred Target PHY
- * @param _rtn Preferred Retransmission number
- * @param _latency Preferred Maximum Transport Latency (msec)
- * @param _pd_min Minimum Presentation Delay (usec)
- * @param _pd_max Maximum Presentation Delay (usec)
- * @param _pref_pd_min Preferred Minimum Presentation Delay (usec)
- * @param _pref_pd_max Preferred Maximum Presentation Delay (usec)
- */
-#define BT_BAP_QOS_CFG_PREF(_unframed_supported, _phy, _rtn, _latency, _pd_min, _pd_max,           \
-			    _pref_pd_min, _pref_pd_max)                                            \
-	{                                                                                          \
-		.unframed_supported = _unframed_supported, .phy = _phy, .rtn = _rtn,               \
-		.latency = _latency, .pd_min = _pd_min, .pd_max = _pd_max,                         \
-		.pref_pd_min = _pref_pd_min, .pref_pd_max = _pref_pd_max,                          \
-	}
-
-/** @brief Audio Stream Quality of Service Preference structure. */
-struct bt_bap_qos_cfg_pref {
-	/**
-	 * @brief Unframed PDUs supported
-	 *
-	 *  Unlike the other fields, this is not a preference but whether
-	 *  the codec supports unframed ISOAL PDUs.
-	 */
-	bool unframed_supported;
-
-	/**
-	 * @brief Preferred PHY bitfield
-	 *
-	 * Bitfield consisting of one or more of @ref BT_GAP_LE_PHY_1M, @ref BT_GAP_LE_PHY_2M and
-	 * @ref BT_GAP_LE_PHY_CODED.
-	 */
-	uint8_t phy;
-
-	/**
-	 * @brief Preferred Retransmission Number
-	 *
-	 * @ref BT_AUDIO_RTN_PREF_NONE indicates no preference.
-	 */
-	uint8_t rtn;
-
-	/**
-	 * Preferred Transport Latency
-	 *
-	 * Value range @ref BT_ISO_LATENCY_MIN to @ref BT_ISO_LATENCY_MAX
-	 */
-	uint16_t latency;
-
-	/**
-	 * @brief Minimum Presentation Delay in microseconds
-	 *
-	 * Unlike the other fields, this is not a preference but a minimum requirement.
-	 *
-	 * Value range 0 to @ref BT_AUDIO_PD_MAX
-	 */
-	uint32_t pd_min;
-
-	/**
-	 * @brief Maximum Presentation Delay in microseconds
-	 *
-	 * Unlike the other fields, this is not a preference but a maximum requirement.
-	 *
-	 * Value range @ref bt_bap_qos_cfg_pref.pd_min to @ref BT_AUDIO_PD_MAX
-	 */
-	uint32_t pd_max;
-
-	/**
-	 * @brief Preferred minimum Presentation Delay in microseconds
-	 *
-	 * Value range @ref bt_bap_qos_cfg_pref.pd_min to @ref bt_bap_qos_cfg_pref.pd_max, or
-	 * @ref BT_AUDIO_PD_PREF_NONE to indicate no preference.
-	 */
-	uint32_t pref_pd_min;
-
-	/**
-	 * @brief Preferred maximum Presentation Delay in microseconds
-	 *
-	 * Value range @ref bt_bap_qos_cfg_pref.pd_min to @ref bt_bap_qos_cfg_pref.pd_max,
-	 * and higher than or equal to @ref bt_bap_qos_cfg_pref.pref_pd_min, or
-	 * @ref BT_AUDIO_PD_PREF_NONE to indicate no preference.
-	 */
-	uint32_t pref_pd_max;
-};
-
 /** Periodic advertising state reported by the Scan Delegator */
 enum bt_bap_pa_state {
 	/** The periodic advertising has not been synchronized */
@@ -461,7 +375,7 @@ enum bt_bap_bass_att_err {
 };
 
 /** Value indicating that the periodic advertising interval is unknown */
-#define BT_BAP_PA_INTERVAL_UNKNOWN             0xFFFF
+#define BT_BAP_PA_INTERVAL_UNKNOWN             0xFFFFU
 
 /**
  * @brief Broadcast Assistant no BIS sync preference
@@ -469,9 +383,9 @@ enum bt_bap_bass_att_err {
  * Value indicating that the Broadcast Assistant has no preference to which BIS
  * the Scan Delegator syncs to
  */
-#define BT_BAP_BIS_SYNC_NO_PREF 0xFFFFFFFF
+#define BT_BAP_BIS_SYNC_NO_PREF 0xFFFFFFFFU
 /** BIS sync value indicating that the BIG sync has failed for any reason */
-#define BT_BAP_BIS_SYNC_FAILED  0xFFFFFFFF
+#define BT_BAP_BIS_SYNC_FAILED  0xFFFFFFFFU
 
 /** Endpoint states */
 enum bt_bap_ep_state {
@@ -496,138 +410,6 @@ enum bt_bap_ep_state {
 	/** Audio Stream Endpoint Releasing state */
 	BT_BAP_EP_STATE_RELEASING = 0x06,
 };
-
-/**
- * @brief Response Status Code
- *
- * These are sent by the server to the client when a stream operation is
- * requested.
- */
-enum bt_bap_ascs_rsp_code {
-	/** Server completed operation successfully */
-	BT_BAP_ASCS_RSP_CODE_SUCCESS = 0x00,
-	/** Server did not support operation by client */
-	BT_BAP_ASCS_RSP_CODE_NOT_SUPPORTED = 0x01,
-	/** Server rejected due to invalid operation length */
-	BT_BAP_ASCS_RSP_CODE_INVALID_LENGTH = 0x02,
-	/** Invalid ASE ID */
-	BT_BAP_ASCS_RSP_CODE_INVALID_ASE = 0x03,
-	/** Invalid ASE state */
-	BT_BAP_ASCS_RSP_CODE_INVALID_ASE_STATE = 0x04,
-	/** Invalid operation for direction */
-	BT_BAP_ASCS_RSP_CODE_INVALID_DIR = 0x05,
-	/** Capabilities not supported by server */
-	BT_BAP_ASCS_RSP_CODE_CAP_UNSUPPORTED = 0x06,
-	/** Configuration parameters not supported by server */
-	BT_BAP_ASCS_RSP_CODE_CONF_UNSUPPORTED = 0x07,
-	/** Configuration parameters rejected by server */
-	BT_BAP_ASCS_RSP_CODE_CONF_REJECTED = 0x08,
-	/** Invalid Configuration parameters */
-	BT_BAP_ASCS_RSP_CODE_CONF_INVALID = 0x09,
-	/** Unsupported metadata */
-	BT_BAP_ASCS_RSP_CODE_METADATA_UNSUPPORTED = 0x0a,
-	/** Metadata rejected by server */
-	BT_BAP_ASCS_RSP_CODE_METADATA_REJECTED = 0x0b,
-	/** Invalid metadata */
-	BT_BAP_ASCS_RSP_CODE_METADATA_INVALID = 0x0c,
-	/** Server has insufficient resources */
-	BT_BAP_ASCS_RSP_CODE_NO_MEM = 0x0d,
-	/** Unspecified error */
-	BT_BAP_ASCS_RSP_CODE_UNSPECIFIED = 0x0e,
-};
-
-/**
- * @brief Response Reasons
- *
- * These are used if the @ref bt_bap_ascs_rsp_code value is
- * @ref BT_BAP_ASCS_RSP_CODE_CONF_UNSUPPORTED, @ref BT_BAP_ASCS_RSP_CODE_CONF_REJECTED or
- * @ref BT_BAP_ASCS_RSP_CODE_CONF_INVALID.
- */
-enum bt_bap_ascs_reason {
-	/** No reason */
-	BT_BAP_ASCS_REASON_NONE = 0x00,
-	/** Codec ID */
-	BT_BAP_ASCS_REASON_CODEC = 0x01,
-	/** Codec configuration */
-	BT_BAP_ASCS_REASON_CODEC_DATA = 0x02,
-	/** SDU interval */
-	BT_BAP_ASCS_REASON_INTERVAL = 0x03,
-	/** Framing */
-	BT_BAP_ASCS_REASON_FRAMING = 0x04,
-	/** PHY */
-	BT_BAP_ASCS_REASON_PHY = 0x05,
-	/** Maximum SDU size*/
-	BT_BAP_ASCS_REASON_SDU = 0x06,
-	/** RTN */
-	BT_BAP_ASCS_REASON_RTN = 0x07,
-	/** Max transport latency */
-	BT_BAP_ASCS_REASON_LATENCY = 0x08,
-	/** Presendation delay */
-	BT_BAP_ASCS_REASON_PD = 0x09,
-	/** Invalid CIS mapping */
-	BT_BAP_ASCS_REASON_CIS = 0x0a,
-};
-
-/** @brief Structure storing values of fields of ASE Control Point notification. */
-struct bt_bap_ascs_rsp {
-	/**
-	 * @brief Value of the Response Code field.
-	 *
-	 * The following response codes are accepted:
-	 * - @ref BT_BAP_ASCS_RSP_CODE_SUCCESS
-	 * - @ref BT_BAP_ASCS_RSP_CODE_CAP_UNSUPPORTED
-	 * - @ref BT_BAP_ASCS_RSP_CODE_CONF_UNSUPPORTED
-	 * - @ref BT_BAP_ASCS_RSP_CODE_CONF_REJECTED
-	 * - @ref BT_BAP_ASCS_RSP_CODE_METADATA_UNSUPPORTED
-	 * - @ref BT_BAP_ASCS_RSP_CODE_METADATA_REJECTED
-	 * - @ref BT_BAP_ASCS_RSP_CODE_NO_MEM
-	 * - @ref BT_BAP_ASCS_RSP_CODE_UNSPECIFIED
-	 */
-	enum bt_bap_ascs_rsp_code code;
-
-	/**
-	 * @brief Value of the Reason field.
-	 *
-	 * The meaning of this value depend on the Response Code field.
-	 */
-	union {
-		/**
-		 * @brief Response reason
-		 *
-		 * If the Response Code is one of the following:
-		 * - @ref BT_BAP_ASCS_RSP_CODE_CONF_UNSUPPORTED
-		 * - @ref BT_BAP_ASCS_RSP_CODE_CONF_REJECTED
-		 * all values from @ref bt_bap_ascs_reason can be used.
-		 *
-		 * If the Response Code is one of the following:
-		 * - @ref BT_BAP_ASCS_RSP_CODE_SUCCESS
-		 * - @ref BT_BAP_ASCS_RSP_CODE_CAP_UNSUPPORTED
-		 * - @ref BT_BAP_ASCS_RSP_CODE_NO_MEM
-		 * - @ref BT_BAP_ASCS_RSP_CODE_UNSPECIFIED
-		 * only value @ref BT_BAP_ASCS_REASON_NONE shall be used.
-		 */
-		enum bt_bap_ascs_reason reason;
-
-		/**
-		 * @brief Response metadata type
-		 *
-		 * If the Response Code is one of the following:
-		 * - @ref BT_BAP_ASCS_RSP_CODE_METADATA_UNSUPPORTED
-		 * - @ref BT_BAP_ASCS_RSP_CODE_METADATA_REJECTED
-		 * the value of the Metadata Type shall be used.
-		 */
-		enum bt_audio_metadata_type metadata_type;
-	};
-};
-
-/**
- * @brief Macro used to initialise the object storing values of ASE Control Point notification.
- *
- * @param c Response Code field
- * @param r Reason field - @ref bt_bap_ascs_reason or @ref bt_audio_metadata_type (see notes in
- *          @ref bt_bap_ascs_rsp).
- */
-#define BT_BAP_ASCS_RSP(c, r) (struct bt_bap_ascs_rsp) { .code = c, .reason = r }
 
 /**
  * @struct bt_bap_broadcast_source
@@ -717,8 +499,6 @@ struct bt_bap_scan_delegator_cb {
 	 * @param conn       Pointer to the connection to a remote device if
 	 *                   the change was caused by it, otherwise NULL.
 	 * @param recv_state Pointer to the receive state that was updated.
-	 *
-	 * @return 0 in case of success or negative value in case of error.
 	 */
 	void (*recv_state_updated)(struct bt_conn *conn,
 				   const struct bt_bap_scan_delegator_recv_state *recv_state);
@@ -781,6 +561,8 @@ struct bt_bap_scan_delegator_cb {
 	 * accordance to the @p bis_sync_req within reasonable time. The
 	 * Broadcast Assistant may also request fewer, or none, indexes to
 	 * be synchronized.
+	 * This callback is always called when any of the @p bis_sync_req values are @ref
+	 * BT_BAP_BIS_SYNC_NO_PREF.
 	 *
 	 * @param[in]  conn          Pointer to the connection of the
 	 *                           Broadcast Assistant requesting the sync.
@@ -971,24 +753,26 @@ struct bt_bap_stream {
 struct bt_bap_stream_ops {
 #if defined(CONFIG_BT_BAP_UNICAST) || defined(__DOXYGEN__)
 	/**
-	 * @brief Stream configured callback
+	 * @brief Stream codec configured callback
 	 *
-	 * Configured callback is called whenever an Audio Stream has been configured.
+	 * Codec configured callback is called whenever an Audio Stream has been configured with a
+	 * codec configuration.
 	 *
 	 * @param stream Stream object that has been configured.
 	 * @param pref   Remote QoS preferences.
 	 */
-	void (*configured)(struct bt_bap_stream *stream, const struct bt_bap_qos_cfg_pref *pref);
+	void (*codec_configured)(struct bt_bap_stream *stream,
+				 const struct bt_bap_qos_cfg_pref *pref);
 
 	/**
-	 * @brief Stream QoS set callback
+	 * @brief Stream QoS configured callback
 	 *
-	 * QoS set callback is called whenever an Audio Stream Quality of Service has been set or
-	 * updated.
+	 * QoS configured callback is called whenever an Audio Stream Quality of Service has been
+	 * set or updated.
 	 *
 	 * @param stream Stream object that had its QoS updated.
 	 */
-	void (*qos_set)(struct bt_bap_stream *stream);
+	void (*qos_configured)(struct bt_bap_stream *stream);
 
 	/**
 	 * @brief Stream enabled callback
@@ -1147,7 +931,7 @@ void bt_bap_stream_cb_register(struct bt_bap_stream *stream, struct bt_bap_strea
  * @param ep Remote Audio Endpoint being configured
  * @param codec_cfg Codec configuration
  *
- * @return Allocated Audio Stream object or NULL in case of error.
+ * @return 0 in case of success or negative value in case of error.
  */
 int bt_bap_stream_config(struct bt_conn *conn, struct bt_bap_stream *stream, struct bt_bap_ep *ep,
 			 const struct bt_audio_codec_cfg *codec_cfg);
@@ -1307,6 +1091,10 @@ int bt_bap_stream_stop(struct bt_bap_stream *stream);
  * Broadcast sink streams cannot be released, but can be deleted by bt_bap_broadcast_sink_delete().
  * Broadcast source streams cannot be released, but can be deleted by
  * bt_bap_broadcast_source_delete().
+ *
+ * If the stream's endpoint is non-NULL and its state is @ref BT_BAP_EP_STATE_IDLE,
+ * the function will reset the stream and endpoint locally if the return value is 0,
+ * but will not send the release command.
  *
  * @param stream Stream object
  *
@@ -1554,8 +1342,6 @@ int bt_bap_unicast_server_unregister(void);
  *
  * Only one callback structure can be registered, and attempting to
  * registering more than one will result in an error.
- * Prior to calling this function the Unicast Server needs to be
- * registered with bt_bap_unicast_server_register().
  *
  * @param cb  Unicast server callback structure.
  *
@@ -1568,9 +1354,6 @@ int bt_bap_unicast_server_register_cb(const struct bt_bap_unicast_server_cb *cb)
  *
  * May only unregister a callback structure that has previously been
  * registered by bt_bap_unicast_server_register_cb().
- *
- * Calling this function will issue an release operation on any ASE
- * in a non-idle state.
  *
  * @param cb  Unicast server callback structure.
  *
@@ -1792,9 +1575,10 @@ int bt_bap_unicast_group_foreach_stream(struct bt_bap_unicast_group *unicast_gro
 					bt_bap_unicast_group_foreach_stream_func_t func,
 					void *user_data);
 
-/** Structure holding information of audio stream endpoint */
+/** Structure holding information of a unicast group */
 struct bt_bap_unicast_group_info {
-	/** Presentation delay for sink ASEs
+	/**
+	 * @brief Presentation delay for sink ASEs (central to peripheral audio direction)
 	 *
 	 * Will be @ref BT_BAP_PD_UNSET if no sink streams have been added to group.
 	 * The value does not reflect what has been configured on any remote ASEs, but only the
@@ -1802,13 +1586,79 @@ struct bt_bap_unicast_group_info {
 	 */
 	uint32_t sink_pd;
 
-	/** Presentation delay for source ASEs
+	/**
+	 * @brief Presentation delay for source ASEs (peripheral to central audio direction)
 	 *
 	 * Will be @ref BT_BAP_PD_UNSET if no source streams have been added to group.
 	 * The value does not reflect what has been configured on any remote ASEs, but only the
 	 * local value from when the group was created or reconfigured.
 	 */
 	uint32_t source_pd;
+
+	/**
+	 * @brief Central to Peripheral SDU interval in microseconds
+	 *
+	 * Will be 0 if no sink streams have been added to the group.
+	 */
+	uint32_t c_to_p_interval;
+
+	/**
+	 * @brief Peripheral to Central SDU interval in microseconds
+	 *
+	 * Will be 0 if no source streams have been added to the group.
+	 */
+	uint32_t p_to_c_interval;
+
+	/**
+	 * @brief Central to Peripheral maximum transport latency in milliseconds
+	 *
+	 * Will be 0 if no sink streams have been added to the group.
+	 */
+	uint16_t c_to_p_latency;
+
+	/**
+	 * @brief Peripheral to Central maximum transport latency in milliseconds
+	 *
+	 * Will be 0 if no source streams have been added to the group.
+	 */
+	uint16_t p_to_c_latency;
+
+	/** @brief The framing of the streams in the group */
+	enum bt_bap_qos_cfg_framing framing;
+
+	/**
+	 * @brief The packing of the group
+	 *
+	 * @ref BT_ISO_PACKING_SEQUENTIAL or @ref BT_ISO_PACKING_INTERLEAVED.
+	 */
+	uint8_t packing;
+
+	/**
+	 * @brief Whether any stream in the group has been connected
+	 *
+	 * If this is true, then the group can no longer be modified with e.g.
+	 * bt_bap_unicast_group_reconfig() or bt_bap_unicast_group_add_streams().
+	 */
+	bool has_been_connected;
+
+#if defined(CONFIG_BT_ISO_TEST_PARAMS) || defined(__DOXYGEN__)
+	/**
+	 * @brief Central to Peripheral flush timeout in multiples of the ISO interval
+	 *
+	 * Will be 0 if no sink streams have been added to the group.
+	 */
+	uint8_t c_to_p_ft;
+
+	/**
+	 * @brief Peripheral to Central flush timeout in multiples of the ISO interval
+	 *
+	 * Will be 0 if no source streams have been added to the group.
+	 */
+	uint8_t p_to_c_ft;
+
+	/** @brief ISO interval in 1.25 ms units */
+	uint16_t iso_interval;
+#endif /* CONFIG_BT_ISO_TEST_PARAMS */
 };
 
 /**
@@ -2063,6 +1913,34 @@ int bt_bap_unicast_client_unregister_cb(struct bt_bap_unicast_client_cb *cb);
  */
 int bt_bap_unicast_client_discover(struct bt_conn *conn, enum bt_audio_dir dir);
 
+/**
+ * @brief Get a copy of the QoS configured for the group of the stream
+ *
+ * This may be different from @p stream->qos if the stream has not been QoS configured or if group
+ * has been reconfigured with bt_bap_unicast_group_reconfig(). The QoS returned from this is what
+ * will be applied when bt_bap_stream_qos() is called for the group.
+ *
+ * @param[in] stream The stream to get the QoS configuration information from
+ * @param[out] qos The copy of the QoS configuration data
+ *
+ * @retval 0 Success
+ * @retval -EINVAL @p stream or @p qos are NULL, or @p stream is not part of a group.
+ */
+int bt_bap_unicast_client_qos_from_group(const struct bt_bap_stream *stream,
+					 struct bt_bap_qos_cfg *qos);
+
+/**
+ * @brief Compare two @ref bt_bap_qos_cfg and return whether they are equal
+ *
+ * @param a The first QoS config to compare with
+ * @param b The second QoS config to compare with
+ *
+ * @retval true @p a and @p b points to the same memory (including NULL),
+	   or all fields are identical.
+ * @retval false Either @p a or @p b is NULL or any of the fields are not identical.
+ */
+bool bt_bap_qos_cfg_eq(const struct bt_bap_qos_cfg *a, const struct bt_bap_qos_cfg *b);
+
 /** @} */ /* End of group bt_bap_unicast_client */
 /**
  * @brief BAP Broadcast APIs
@@ -2193,8 +2071,8 @@ int bt_bap_base_get_subgroup_codec_data(const struct bt_bap_base_subgroup *subgr
  * @param[in]  subgroup The subgroup pointer
  * @param[out] meta     Pointer that will point to the resulting codec metadata
  *
+ * @return Length of the metadata on success
  * @retval -EINVAL if arguments are invalid
- * @retval 0 on success
  */
 int bt_bap_base_get_subgroup_codec_meta(const struct bt_bap_base_subgroup *subgroup,
 					uint8_t **meta);
@@ -2657,7 +2535,7 @@ int bt_bap_broadcast_sink_create(struct bt_le_per_adv_sync *pa_sync, uint32_t br
  *
  * @param sink               Pointer to the sink object from the base_recv callback.
  * @param indexes_bitfield   Bitfield of the BIS index to sync to. To sync to e.g. BIS index 1 and
- *                           2, this should have the value of BIT(1) | BIT(2).
+ *                           2, this should have the value of BIT(1U) | BIT(2U).
  * @param streams            Stream object pointers to be used for the receiver. If multiple BIS
  *                           indexes shall be synchronized, multiple streams shall be provided.
  * @param broadcast_code     The 16-octet broadcast code. Shall be supplied if the broadcast is
@@ -2723,7 +2601,9 @@ int bt_bap_scan_delegator_register(struct bt_bap_scan_delegator_cb *cb);
  * Unregister the scan delegator and Broadcast Audio Scan Service (BASS)
  * dynamically at runtime.
  *
- * @return 0 in case of success or negative value in case of error.
+ * @retval 0 Success
+ * @retval -EALREADY Already unregistering
+ * @retval -EAGAIN Not registered
  */
 int bt_bap_scan_delegator_unregister(void);
 
@@ -2792,7 +2672,12 @@ struct bt_bap_scan_delegator_add_src_param {
  *
  * @param param The parameters for adding the new source
  *
- * @return int  errno on failure, or source ID on success.
+ * @return The source ID of the new state if return value is >= 0
+ * @retval -EAGAIN Service not yet registered with bt_bap_scan_delegator_register()
+ * @retval -EINVAL Invalid parameters
+ * @retval -ENOMEM Could not add any more receive states
+ * @retval -EALREADY A receive state with the same advertiser address type, SID, and
+ *          broadcast ID already exists
  */
 int bt_bap_scan_delegator_add_src(const struct bt_bap_scan_delegator_add_src_param *param);
 
@@ -2810,12 +2695,7 @@ struct bt_bap_scan_delegator_mod_src_param {
 	/** Number of subgroups */
 	uint8_t num_subgroups;
 
-	/**
-	 * @brief Subgroup specific information
-	 *
-	 * If a subgroup's metadata_len is set to 0, the existing metadata
-	 * for the subgroup will remain unchanged
-	 */
+	/** Subgroup specific information */
 	struct bt_bap_bass_subgroup subgroups[BT_BAP_BASS_MAX_SUBGROUPS];
 };
 
@@ -3221,4 +3101,4 @@ int bt_bap_broadcast_assistant_read_recv_state(struct bt_conn *conn, uint8_t idx
 }
 #endif
 
-#endif /* ZEPHYR_INCLUDE_BLUETOOTH_AUDIO_BAP_ */
+#endif /* ZEPHYR_INCLUDE_BLUETOOTH_AUDIO_BAP_H_ */

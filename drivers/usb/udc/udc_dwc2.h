@@ -79,6 +79,8 @@ struct udc_dwc2_data {
 	DEVICE_MMIO_NAMED_RAM(core);
 	struct k_spinlock lock;
 	struct k_thread thread_data;
+	/* Condition variable used to synchronously disable in driver thread */
+	struct k_condvar core_disabled;
 	/* Main events the driver thread waits for */
 	struct k_event drv_evt;
 	/* Endpoint is considered disabled when there is no active transfer */
@@ -95,15 +97,13 @@ struct udc_dwc2_data {
 	uint32_t rx_siz[16];
 	/* Isochronous endpoint enabled (IN on bits 0-15, OUT on bits 16-31) */
 	uint32_t iso_enabled;
+	/* Return code from disable executed synchronously in driver thread */
+	int disable_status;
 	uint16_t iso_in_rearm;
 	uint16_t iso_out_rearm;
 	uint16_t ep_out_disable;
 	uint16_t ep_out_stall;
-	uint16_t txf_set;
 	uint16_t pending_tx_flush;
-	uint16_t dfifodepth;
-	uint16_t rxfifo_depth;
-	uint16_t max_txfifo_depth[16];
 	uint16_t sof_num;
 	/* Configuration flags */
 	unsigned int dynfifosizing : 1;
@@ -133,6 +133,7 @@ struct udc_dwc2_config {
 	size_t num_out_eps;
 	struct udc_ep_config *ep_cfg_in;
 	struct udc_ep_config *ep_cfg_out;
+	const uint16_t *const fifo_sizes;
 	/* Pointer to pin control configuration or NULL */
 	struct pinctrl_dev_config *const pcfg;
 	/* Pointer to vendor quirks or NULL */
@@ -150,11 +151,17 @@ static inline struct usb_dwc2_reg *dwc2_get_base(const struct device *dev)
 	return (struct usb_dwc2_reg *)DEVICE_MMIO_NAMED_GET(dev, core);
 }
 
-#if DT_HAS_COMPAT_STATUS_OKAY(espressif_esp32_usb_otg)
-#include "udc_dwc2_esp32_usb_otg.h"
+#if DT_HAS_COMPAT_STATUS_OKAY(espressif_esp32_usb_otg_fs)
+#include "udc_dwc2_esp32_usb_otg_fs.h"
+#endif
+#if DT_HAS_COMPAT_STATUS_OKAY(espressif_esp32_usb_otg_hs)
+#include "udc_dwc2_esp32_usb_otg_hs.h"
 #endif
 #if DT_HAS_COMPAT_STATUS_OKAY(infineon_usbhs)
 #include "udc_dwc2_infineon_usbhs.h"
+#endif
+#if DT_HAS_COMPAT_STATUS_OKAY(infineon_xmc4xxx_usb)
+#include "udc_dwc2_xmc4xxx.h"
 #endif
 #if DT_HAS_COMPAT_STATUS_OKAY(nordic_nrf_usbhs)
 #include "udc_dwc2_nrf_usbhs.h"

@@ -12,10 +12,15 @@ supported:
   - uart
   - gpio
   - counter
+  - watchdog
   - bluetooth
   - i2c
   - pwm
   - entropy
+  - dma
+  - spi
+  - crypto
+  - adc
 testing:
   ignore_tags:
     - pm

@@ -12,7 +12,7 @@ config MBEDTLS_CONFIG_FILE
 	default MBEDTLS_CFG_FILE if MBEDTLS_CFG_FILE != "" # deprecated
 	default "config-mbedtls.h"
 	help
-	  Use a specific mbedTLS configuration file. The default config file
+	  Use a specific Mbed TLS configuration file. The default config file
 	  file can be tweaked with Kconfig. The default configuration is
 	  suitable to communicate with majority of HTTPS servers on the Internet,
 	  but has relatively many features enabled. To optimize resources for
@@ -98,6 +98,23 @@ config MBEDTLS_SSL_ENCRYPT_THEN_MAC
 	  padding oracle attacks. Disable only if interoperability
 	  with non-compliant peers is required.
 
+config MBEDTLS_SSL_MAX_FRAGMENT_LENGTH
+	bool "Maximum Fragment Length (MFL) extension support (RFC 6066)"
+	depends on !MBEDTLS_SSL_PROTO_TLS1_3
+	default y
+	help
+	  Enable support for negotiating a Maximum Fragment Length (MFL)
+	  (RFC 6066), allowing a smaller fragment size to be
+	  requested than the configured buffer size. Not supported by
+	  Mbed TLS in TLS 1.3 mode.
+
+config MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH
+	bool "Automatic post-handshake buffer resize"
+	depends on MBEDTLS_SSL_MAX_FRAGMENT_LENGTH
+	help
+	  When this option is enabled, the SSL buffer will be resized automatically
+	  based on the negotiated maximum fragment length in each direction.
+
 endif # MBEDTLS_SSL_PROTO_TLS1_2
 
 if MBEDTLS_SSL_PROTO_TLS1_2 || MBEDTLS_SSL_PROTO_TLS1_3
@@ -141,8 +158,6 @@ config MBEDTLS_KEY_EXCHANGE_ALL_ENABLED
 	select MBEDTLS_KEY_EXCHANGE_ECDHE_PSK_ENABLED
 	select MBEDTLS_KEY_EXCHANGE_ECDHE_RSA_ENABLED
 	select MBEDTLS_KEY_EXCHANGE_ECDHE_ECDSA_ENABLED
-	select MBEDTLS_KEY_EXCHANGE_ECDH_ECDSA_ENABLED
-	select MBEDTLS_KEY_EXCHANGE_ECDH_RSA_ENABLED
 	select MBEDTLS_KEY_EXCHANGE_ECJPAKE_ENABLED
 
 config MBEDTLS_KEY_EXCHANGE_PSK_ENABLED
@@ -154,10 +169,17 @@ config MBEDTLS_KEY_EXCHANGE_ECDHE_PSK_ENABLED
 
 config MBEDTLS_PSK_MAX_LEN
 	int "Max size of TLS pre-shared keys"
+	default 48 if MBEDTLS_SSL_SESSION_TICKETS && PSA_WANT_ALG_SHA_384
 	default 32
 	help
 	  Max size of TLS pre-shared keys, in bytes. It has no effect if no
 	  PSK key exchange is used.
+
+	  TLS 1.3 session tickets derive a resumption PSK that has a length
+	  as long as the hash of the negotiated ciphersuite. Mbed TLS enforces
+	  this limit when the PSK is loaded during a resumption handshake.
+	  When session tickets and SHA-384 based ciphersuites are enabled, the
+	  default therefore needs to be raised to 48.
 
 config MBEDTLS_KEY_EXCHANGE_ECDHE_RSA_ENABLED
 	bool "ECDHE-RSA based ciphersuite modes"
@@ -168,16 +190,6 @@ config MBEDTLS_KEY_EXCHANGE_ECDHE_RSA_ENABLED
 config MBEDTLS_KEY_EXCHANGE_ECDHE_ECDSA_ENABLED
 	bool "ECDHE-ECDSA based ciphersuite modes"
 	depends on PSA_WANT_ALG_ECDH && PSA_WANT_ALG_ECDSA
-	depends on MBEDTLS_X509_CRT_PARSE_C
-
-config MBEDTLS_KEY_EXCHANGE_ECDH_ECDSA_ENABLED
-	bool "ECDH-ECDSA based ciphersuite modes"
-	depends on PSA_WANT_ALG_ECDH && PSA_WANT_ALG_ECDSA
-	depends on MBEDTLS_X509_CRT_PARSE_C
-
-config MBEDTLS_KEY_EXCHANGE_ECDH_RSA_ENABLED
-	bool "ECDH-RSA based ciphersuite modes"
-	depends on PSA_WANT_ALG_ECDH
 	depends on MBEDTLS_X509_CRT_PARSE_C
 
 config MBEDTLS_KEY_EXCHANGE_ECJPAKE_ENABLED
@@ -222,7 +234,7 @@ config MBEDTLS_HAVE_TIME_DATE
 	bool "Date/time validation in mbed TLS"
 	help
 	  System has time.h, time(), and an implementation for gmtime_r().
-	  There also need to be a valid time source in the system, as mbedTLS
+	  There also need to be a valid time source in the system, as Mbed TLS
 	  expects a valid date/time for certificate validation.
 
 config MBEDTLS_SSL_CACHE_C

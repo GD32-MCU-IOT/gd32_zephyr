@@ -33,6 +33,10 @@ if(CONFIG_HAS_GD32_HAL)
     zephyr_compile_definitions(HXTAL_VALUE=25000000 HXTAL_VALUE_8M=25000000)
   endif()
 
+  if((CONFIG_SOC_GD32F405 OR CONFIG_SOC_GD32F407) AND CONFIG_GD32_HXTAL_8MHZ)
+    zephyr_compile_definitions(__SYSTEM_CLOCK_168M_PLL_8M_HXTAL=168000000)
+  endif()
+
   # Series with a DTS-configured clock tree take HXTAL_VALUE from devicetree
   if(CONFIG_GD32_HXTAL_DT_FREQ)
     zephyr_compile_definitions(HXTAL_VALUE=${CONFIG_GD32_HXTAL_DT_FREQ})

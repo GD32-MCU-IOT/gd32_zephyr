@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 zephyr_library()
-zephyr_library_link_libraries_ifdef(CONFIG_MBEDTLS_BUILTIN mbedTLS)
-# Add some Mbed TLS' internal folders where there are files included from
-# "psa_crypto_driver_wrappers.h" in "src/its/transform/aead.c".
-if(CONFIG_SECURE_STORAGE_ITS_TRANSFORM_IMPLEMENTATION_AEAD)
+
+if(CONFIG_SECURE_STORAGE_ITS_TRANSFORM_IMPLEMENTATION_AEAD AND CONFIG_TF_PSA_CRYPTO_BUILTIN)
+  zephyr_library_link_libraries(tfpsacrypto)
+  # Inherit tfpsacrypto's private include directories for access to psa_crypto_driver_wrappers.h.
   zephyr_library_include_directories($<TARGET_PROPERTY:tfpsacrypto,INCLUDE_DIRECTORIES>)
 endif()
 
@@ -51,20 +51,21 @@ endif()
 
 if(CONFIG_SECURE_STORAGE_ITS_TRANSFORM_IMPLEMENTATION_AEAD)
 
-  # Make the aead_get.h header available whenever none of the Zephyr-provided
+  # Make the aead.h header available whenever none of the Zephyr-provided
   # implementations are in use. In that case either the custom or an additional
   # option added downstream is used, and it needs that header file.
 
-  if((NOT CONFIG_SECURE_STORAGE_ITS_TRANSFORM_AEAD_SCHEME_AES_GCM
+  if(CONFIG_SECURE_STORAGE_ITS_TRANSFORM_AEAD_CRYPT_CUSTOM
+  OR (NOT CONFIG_SECURE_STORAGE_ITS_TRANSFORM_AEAD_SCHEME_AES_GCM
       AND NOT CONFIG_SECURE_STORAGE_ITS_TRANSFORM_AEAD_SCHEME_CHACHA20_POLY1305)
   OR (NOT CONFIG_SECURE_STORAGE_ITS_TRANSFORM_AEAD_KEY_PROVIDER_DEVICE_ID_HASH
       AND NOT CONFIG_SECURE_STORAGE_ITS_TRANSFORM_AEAD_KEY_PROVIDER_ENTRY_UID_HASH)
   OR (NOT CONFIG_SECURE_STORAGE_ITS_TRANSFORM_AEAD_NONCE_PROVIDER_DEFAULT))
-    make_available(its/transform/aead_get.h)
+    make_available(its/transform/aead.h)
   endif()
 
 endif() # CONFIG_SECURE_STORAGE_ITS_TRANSFORM_IMPLEMENTATION_AEAD
 
 if(CONFIG_SECURE_STORAGE_ITS_STORE_SETTINGS_NAME_CUSTOM)
-  make_available(its/store/settings_get.h)
+  make_available(its/store/settings.h)
 endif()

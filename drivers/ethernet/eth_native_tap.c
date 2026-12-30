@@ -42,7 +42,8 @@ LOG_MODULE_REGISTER(LOG_MODULE_NAME);
 
 #include "eth_native_tap_priv.h"
 #include "nsi_host_trampolines.h"
-#include "eth.h"
+
+#define DT_DRV_COMPAT zephyr_native_tap
 
 #define NET_BUF_TIMEOUT K_MSEC(100)
 
@@ -56,6 +57,7 @@ struct eth_context {
 	uint8_t recv[NET_ETH_MTU + ETH_HDR_LEN];
 	uint8_t send[NET_ETH_MTU + ETH_HDR_LEN];
 	uint8_t mac_addr[6];
+	struct net_eth_mac_config mac_config;
 	struct net_if *iface;
 	const char *if_name;
 	k_tid_t rx_thread;
@@ -66,35 +68,52 @@ struct eth_context {
 	bool status;
 	bool promisc_mode;
 
+	/* Per-instance command line options */
+	const char *if_name_cmd_opt;
+	const char *mac_addr_cmd_opt;
+#ifdef CONFIG_NET_IPV4
+	const char *ipv4_addr_cmd_opt;
+	const char *ipv4_nm_cmd_opt;
+	const char *ipv4_gw_cmd_opt;
+#endif
+
 #if defined(CONFIG_NET_STATISTICS_ETHERNET)
 	struct net_stats_eth stats;
 #endif
-#if defined(CONFIG_ETH_NATIVE_TAP_PTP_CLOCK)
+#if defined(CONFIG_PTP_CLOCK_NATIVE)
 	const struct device *ptp_clock;
 #endif
 };
 
-static const char *if_name_cmd_opt;
-static const char *mac_addr_cmd_opt;
-#ifdef CONFIG_NET_IPV4
-static const char *ipv4_addr_cmd_opt;
-static const char *ipv4_nm_cmd_opt;
-static const char *ipv4_gw_cmd_opt;
-#endif
-
-static void update_pkt_timestamp(struct net_pkt *pkt)
+#if defined(CONFIG_PTP_CLOCK_NATIVE)
+static bool update_pkt_timestamp(struct eth_context *ctx, struct net_pkt *pkt)
 {
 	struct net_ptp_time timestamp = {
 		.second = UINT64_MAX,
 		.nanosecond = UINT32_MAX,
 	};
 
-	if (eth_clock_gettime(&timestamp.second, &timestamp.nanosecond) < 0) {
-		LOG_DBG("Failed to retrieve packet timestamp");
+	if (ctx->ptp_clock == NULL) {
+		return false;
+	}
+
+	if (ptp_clock_get(ctx->ptp_clock, &timestamp) < 0) {
+		LOG_DBG("Failed to retrieve PTP clock timestamp");
+		return false;
 	}
 
 	net_pkt_set_timestamp(pkt, &timestamp);
+	return true;
 }
+#else
+static bool update_pkt_timestamp(struct eth_context *ctx, struct net_pkt *pkt)
+{
+	ARG_UNUSED(ctx);
+	ARG_UNUSED(pkt);
+
+	return false;
+}
+#endif
 
 static inline bool queue_tx_timestamp(struct net_pkt *pkt)
 {
@@ -109,15 +128,10 @@ static inline bool queue_tx_timestamp(struct net_pkt *pkt)
 #endif
 }
 
-
-#define DEFINE_RX_THREAD(x, _)						\
-	K_KERNEL_STACK_DEFINE(rx_thread_stack_##x,			\
-			      CONFIG_ARCH_POSIX_RECOMMENDED_STACK_SIZE);\
-	static struct k_thread rx_thread_data_##x
-
-LISTIFY(CONFIG_ETH_NATIVE_TAP_INTERFACE_COUNT, DEFINE_RX_THREAD, (;), _);
-
 #if defined(CONFIG_NET_GPTP)
+BUILD_ASSERT(DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) == CONFIG_NET_GPTP_NUM_PORTS,
+	     "Number of network interfaces must match gPTP port count");
+
 static bool need_timestamping(struct gptp_hdr *hdr)
 {
 	switch (hdr->message_type) {
@@ -226,7 +240,7 @@ static int eth_send(const struct device *dev, struct net_pkt *pkt)
 	}
 
 	/* Native TAP can only provide an approximate host-side TX timestamp. */
-	update_pkt_timestamp(pkt);
+	(void)update_pkt_timestamp(ctx, pkt);
 	bool timestamp_queued = update_gptp(net_pkt_iface(pkt), pkt, true);
 
 	if (!timestamp_queued && net_pkt_is_tx_timestamping(pkt)) {
@@ -278,7 +292,9 @@ static int read_data(struct eth_context *ctx, int fd)
 		return status;
 	}
 
-	update_pkt_timestamp(pkt);
+	if (update_pkt_timestamp(ctx, pkt)) {
+		net_pkt_set_rx_timestamping(pkt, true);
+	}
 	(void)update_gptp(iface, pkt, false);
 
 	if (net_recv_data(iface, pkt) < 0) {
@@ -335,10 +351,6 @@ static void create_rx_handler(struct eth_context *ctx)
 static void eth_iface_init(struct net_if *iface)
 {
 	struct eth_context *ctx = net_if_get_device(iface)->data;
-#if !defined(CONFIG_ETH_NATIVE_TAP_RANDOM_MAC)
-	const char *mac_addr =
-		mac_addr_cmd_opt ? mac_addr_cmd_opt : CONFIG_ETH_NATIVE_TAP_MAC_ADDR;
-#endif
 #ifdef CONFIG_NET_IPV4
 	struct net_in_addr addr, netmask;
 #endif
@@ -351,47 +363,19 @@ static void eth_iface_init(struct net_if *iface)
 		return;
 	}
 
-	net_lldp_set_lldpdu(iface);
-
 	ctx->init_done = true;
 
-#if defined(CONFIG_ETH_NATIVE_TAP_RANDOM_MAC)
-	/* 00-00-5E-00-53-xx Documentation RFC 7042 */
-	gen_random_mac(ctx->mac_addr, 0x00, 0x00, 0x5E);
-
-	ctx->mac_addr[3] = 0x00;
-	ctx->mac_addr[4] = 0x53;
-
-	/* The TUN/TAP setup script will by default set the MAC address of host
-	 * interface to 00:00:5E:00:53:FF so do not allow that.
-	 */
-	if (ctx->mac_addr[5] == 0xff) {
-		ctx->mac_addr[5] = 0x01;
-	}
-#else
-	/* Difficult to configure MAC addresses any sane way if we have more
-	 * than one network interface.
-	 */
-	BUILD_ASSERT(CONFIG_ETH_NATIVE_TAP_INTERFACE_COUNT == 1,
-		     "Cannot have static MAC if interface count > 1");
-
-	if (mac_addr[0] != 0) {
-		if (net_bytes_from_str(ctx->mac_addr, sizeof(ctx->mac_addr), mac_addr) < 0) {
-			LOG_ERR("Invalid MAC address %s", mac_addr);
+	if (ctx->mac_addr_cmd_opt != NULL) {
+		if (net_bytes_from_str(ctx->mac_addr, sizeof(ctx->mac_addr),
+				       ctx->mac_addr_cmd_opt) < 0) {
+			LOG_ERR("Invalid MAC address %s", ctx->mac_addr_cmd_opt);
 		}
-	}
-#endif
-
-	/* If we have only one network interface, then use the name
-	 * defined in the Kconfig directly. This way there is no need to
-	 * change the documentation etc. and break things.
-	 */
-	if (CONFIG_ETH_NATIVE_TAP_INTERFACE_COUNT == 1) {
-		ctx->if_name = CONFIG_ETH_NATIVE_TAP_DRV_NAME;
+	} else {
+		(void)net_eth_mac_load(&ctx->mac_config, ctx->mac_addr);
 	}
 
-	if (if_name_cmd_opt != NULL) {
-		ctx->if_name = if_name_cmd_opt;
+	if (ctx->if_name_cmd_opt != NULL) {
+		ctx->if_name = ctx->if_name_cmd_opt;
 	}
 
 	LOG_DBG("Interface %p using \"%s\"", iface, ctx->if_name);
@@ -399,27 +383,28 @@ static void eth_iface_init(struct net_if *iface)
 	net_if_set_link_addr(iface, ctx->mac_addr, sizeof(ctx->mac_addr), NET_LINK_ETHERNET);
 
 #ifdef CONFIG_NET_IPV4
-	if (ipv4_addr_cmd_opt != NULL) {
-		if (net_addr_pton(NET_AF_INET, ipv4_addr_cmd_opt, &addr) == 0) {
+	if (ctx->ipv4_addr_cmd_opt != NULL) {
+		if (net_addr_pton(NET_AF_INET, ctx->ipv4_addr_cmd_opt, &addr) == 0) {
 			net_if_ipv4_addr_add(iface, &addr, NET_ADDR_MANUAL, 0);
 
-			if (ipv4_nm_cmd_opt != NULL) {
-				if (net_addr_pton(NET_AF_INET, ipv4_nm_cmd_opt, &netmask) == 0) {
+			if (ctx->ipv4_nm_cmd_opt != NULL) {
+				if (net_addr_pton(NET_AF_INET, ctx->ipv4_nm_cmd_opt,
+						  &netmask) == 0) {
 					net_if_ipv4_set_netmask_by_addr(iface, &addr, &netmask);
 				} else {
-					LOG_ERR("Invalid netmask: %s", ipv4_nm_cmd_opt);
+					LOG_ERR("Invalid netmask: %s", ctx->ipv4_nm_cmd_opt);
 				}
 			}
 		} else {
-			LOG_ERR("Invalid address: %s", ipv4_addr_cmd_opt);
+			LOG_ERR("Invalid address: %s", ctx->ipv4_addr_cmd_opt);
 		}
 	}
 
-	if (ipv4_gw_cmd_opt != NULL) {
-		if (net_addr_pton(NET_AF_INET, ipv4_gw_cmd_opt, &addr) == 0) {
+	if (ctx->ipv4_gw_cmd_opt != NULL) {
+		if (net_addr_pton(NET_AF_INET, ctx->ipv4_gw_cmd_opt, &addr) == 0) {
 			net_if_ipv4_set_gw(iface, &addr);
 		} else {
-			LOG_ERR("Invalid gateway: %s", ipv4_gw_cmd_opt);
+			LOG_ERR("Invalid gateway: %s", ctx->ipv4_gw_cmd_opt);
 		}
 	}
 #endif
@@ -444,9 +429,6 @@ static enum ethernet_hw_caps eth_native_tap_get_capabilities(const struct device
 #if defined(CONFIG_ETH_NATIVE_TAP_VLAN_TAG_STRIP)
 		| ETHERNET_HW_VLAN_TAG_STRIP
 #endif
-#if defined(CONFIG_ETH_NATIVE_TAP_PTP_CLOCK)
-		| ETHERNET_PTP
-#endif
 #if defined(CONFIG_NET_PROMISCUOUS_MODE)
 		| ETHERNET_PROMISC_MODE
 #endif
@@ -456,7 +438,7 @@ static enum ethernet_hw_caps eth_native_tap_get_capabilities(const struct device
 		;
 }
 
-#if defined(CONFIG_ETH_NATIVE_TAP_PTP_CLOCK)
+#if defined(CONFIG_PTP_CLOCK_NATIVE)
 static const struct device *eth_get_ptp_clock(const struct device *dev,
 					      struct net_if *iface __unused)
 {
@@ -522,127 +504,91 @@ static const struct ethernet_api eth_if_api = {
 #if defined(CONFIG_NET_STATISTICS_ETHERNET)
 	.get_stats = get_stats,
 #endif
-#if defined(CONFIG_ETH_NATIVE_TAP_PTP_CLOCK)
+#if defined(CONFIG_PTP_CLOCK_NATIVE)
 	.get_ptp_clock = eth_get_ptp_clock,
 #endif
 };
 
-#define DEFINE_ETH_DEV_DATA(x, _)					     \
-	static struct eth_context eth_context_data_##x = {		     \
-		.if_name = CONFIG_ETH_NATIVE_TAP_DRV_NAME #x,		     \
-		.rx_thread = &rx_thread_data_##x,			     \
-		.rx_stack = rx_thread_stack_##x,			     \
-		.rx_stack_size = K_KERNEL_STACK_SIZEOF(rx_thread_stack_##x), \
-	}
+#define NATIVE_TAP_PTP_CLOCK(inst)                                                                 \
+	IF_ENABLED(CONFIG_PTP_CLOCK_NATIVE,                                                        \
+		   (.ptp_clock = DEVICE_DT_GET_OR_NULL(DT_INST_CHILD(inst, ptp_clock)),))
 
-LISTIFY(CONFIG_ETH_NATIVE_TAP_INTERFACE_COUNT, DEFINE_ETH_DEV_DATA, (;), _);
+#define NATIVE_TAP_INIT(inst)                                                                      \
+	K_KERNEL_STACK_DEFINE(rx_thread_stack_##inst, CONFIG_ARCH_POSIX_RECOMMENDED_STACK_SIZE);   \
+	static struct k_thread rx_thread_data_##inst;                                              \
+                                                                                                   \
+	static struct eth_context eth_context_data_##inst = {                                      \
+		.if_name = DT_INST_PROP_OR(inst, host_interface,                                   \
+					   DEVICE_DT_NAME(DT_DRV_INST(inst))),                     \
+		.mac_config = NET_ETH_MAC_DT_INST_CONFIG_INIT(inst),                               \
+		.rx_thread = &rx_thread_data_##inst,                                               \
+		.rx_stack = rx_thread_stack_##inst,                                                \
+		.rx_stack_size = K_KERNEL_STACK_SIZEOF(rx_thread_stack_##inst),                    \
+		NATIVE_TAP_PTP_CLOCK(inst)                                                         \
+	};                                                                                         \
+                                                                                                   \
+	ETH_NET_DEVICE_DT_INST_DEFINE(inst,                                                        \
+			    NULL,                                                                  \
+			    NULL,                                                                  \
+			    &eth_context_data_##inst,                                              \
+			    NULL,                                                                  \
+			    CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,                                   \
+			    &eth_if_api,                                                           \
+			    NET_ETH_MTU);
 
-#define DEFINE_ETH_DEVICE(x, _)						\
-	ETH_NET_DEVICE_INIT(eth_native_tap_##x,				\
-			    CONFIG_ETH_NATIVE_TAP_DRV_NAME #x,		\
-			    NULL, NULL,	&eth_context_data_##x, NULL,	\
-			    CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,	\
-			    &eth_if_api,				\
-			    NET_ETH_MTU)
+DT_INST_FOREACH_STATUS_OKAY(NATIVE_TAP_INIT)
 
-LISTIFY(CONFIG_ETH_NATIVE_TAP_INTERFACE_COUNT, DEFINE_ETH_DEVICE, (;), _);
+#define INST_NAME(inst) DEVICE_DT_NAME(DT_DRV_INST(inst))
 
-#if defined(CONFIG_ETH_NATIVE_TAP_PTP_CLOCK)
-
-#if defined(CONFIG_NET_GPTP)
-BUILD_ASSERT(								\
-	CONFIG_ETH_NATIVE_TAP_INTERFACE_COUNT == CONFIG_NET_GPTP_NUM_PORTS, \
-	"Number of network interfaces must match gPTP port count");
+#ifdef CONFIG_NET_IPV4
+#define NATIVE_TAP_IPV4_COMMAND_LINE_OPTS(inst)                                                    \
+	{                                                                                          \
+		.is_mandatory = false,                                                             \
+		.option = INST_NAME(inst) "_ipv4-addr",                                            \
+		.name = "ipv4",                                                                    \
+		.type = 's',                                                                       \
+		.dest = (void *)&eth_context_data_##inst.ipv4_addr_cmd_opt,                        \
+		.descript = "IPv4 address for " INST_NAME(inst),                                   \
+	},                                                                                         \
+	{                                                                                          \
+		.is_mandatory = false,                                                             \
+		.option = INST_NAME(inst) "_ipv4-gw",                                              \
+		.name = "ipv4",                                                                    \
+		.type = 's',                                                                       \
+		.dest = (void *)&eth_context_data_##inst.ipv4_gw_cmd_opt,                          \
+		.descript = "IPv4 gateway for " INST_NAME(inst),                                   \
+	},                                                                                         \
+	{                                                                                          \
+		.is_mandatory = false,                                                             \
+		.option = INST_NAME(inst) "_ipv4-nm",                                              \
+		.name = "ipv4",                                                                    \
+		.type = 's',                                                                       \
+		.dest = (void *)&eth_context_data_##inst.ipv4_nm_cmd_opt,                          \
+		.descript = "IPv4 netmask for " INST_NAME(inst),                                   \
+	},
+#else
+#define NATIVE_TAP_IPV4_COMMAND_LINE_OPTS(inst)
 #endif
 
-struct ptp_context {
-	struct eth_context *eth_context;
-};
-
-#define DEFINE_PTP_DEV_DATA(x, _) \
-	static struct ptp_context ptp_context_##x
-
-LISTIFY(CONFIG_ETH_NATIVE_TAP_INTERFACE_COUNT, DEFINE_PTP_DEV_DATA, (;), _);
-
-static int ptp_clock_set_native_tap(const struct device *clk, struct net_ptp_time *tm)
-{
-	ARG_UNUSED(clk);
-	ARG_UNUSED(tm);
-
-	/* We cannot set the host device time so this function
-	 * does nothing.
-	 */
-
-	return 0;
-}
-
-static int ptp_clock_get_native_tap(const struct device *clk, struct net_ptp_time *tm)
-{
-	ARG_UNUSED(clk);
-
-	return eth_clock_gettime(&tm->second, &tm->nanosecond);
-}
-
-static int ptp_clock_adjust_native_tap(const struct device *clk, int increment)
-{
-	ARG_UNUSED(clk);
-	ARG_UNUSED(increment);
-
-	/* We cannot adjust the host device time so this function
-	 * does nothing.
-	 */
-
-	return 0;
-}
-
-static int ptp_clock_rate_adjust_native_tap(const struct device *clk, double ratio)
-{
-	ARG_UNUSED(clk);
-	ARG_UNUSED(ratio);
-
-	/* We cannot adjust the host device time so this function
-	 * does nothing.
-	 */
-
-	return 0;
-}
-
-static DEVICE_API(ptp_clock, api) = {
-	.set = ptp_clock_set_native_tap,
-	.get = ptp_clock_get_native_tap,
-	.adjust = ptp_clock_adjust_native_tap,
-	.rate_adjust = ptp_clock_rate_adjust_native_tap,
-};
-
-#define PTP_INIT_FUNC(x, _)						\
-	static int ptp_init_##x(const struct device *port)			\
-	{								\
-		const struct device *const eth_dev = DEVICE_GET(eth_native_tap_##x); \
-		struct eth_context *context = eth_dev->data;	\
-		struct ptp_context *ptp_context = port->data;	\
-									\
-		context->ptp_clock = port;				\
-		ptp_context->eth_context = context;			\
-									\
-		return 0;						\
-	}
-
-LISTIFY(CONFIG_ETH_NATIVE_TAP_INTERFACE_COUNT, PTP_INIT_FUNC, (), _)
-
-#define DEFINE_PTP_DEVICE(x, _)						\
-	DEVICE_DEFINE(eth_native_tap_ptp_clock_##x,			\
-			    PTP_CLOCK_NAME "_" #x,			\
-			    ptp_init_##x,				\
-			    NULL,					\
-			    &ptp_context_##x,				\
-			    NULL,					\
-			    POST_KERNEL,				\
-			    CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,	\
-			    &api)
-
-LISTIFY(CONFIG_ETH_NATIVE_TAP_INTERFACE_COUNT, DEFINE_PTP_DEVICE, (;), _);
-
-#endif /* CONFIG_ETH_NATIVE_TAP_PTP_CLOCK */
+#define NATIVE_TAP_COMMAND_LINE_OPTS(inst)                                                         \
+	{                                                                                          \
+		.is_mandatory = false,                                                             \
+		.option = INST_NAME(inst) "_eth-if",                                               \
+		.name = "name",                                                                    \
+		.type = 's',                                                                       \
+		.dest = (void *)&eth_context_data_##inst.if_name_cmd_opt,                          \
+		.descript = "Name of the eth interface to use for "                                \
+			    INST_NAME(inst),                                                       \
+	},                                                                                         \
+	{                                                                                          \
+		.is_mandatory = false,                                                             \
+		.option = INST_NAME(inst) "_mac-addr",                                             \
+		.name = "mac",                                                                     \
+		.type = 's',                                                                       \
+		.dest = (void *)&eth_context_data_##inst.mac_addr_cmd_opt,                         \
+		.descript = "MAC address for " INST_NAME(inst),                                    \
+	},                                                                                         \
+	NATIVE_TAP_IPV4_COMMAND_LINE_OPTS(inst)
 
 static void add_native_tap_options(void)
 {
@@ -652,16 +598,16 @@ static void add_native_tap_options(void)
 			.option = "eth-if",
 			.name = "name",
 			.type = 's',
-			.dest = (void *)&if_name_cmd_opt,
-			.descript = "Name of the eth interface to use",
+			.dest = (void *)&eth_context_data_0.if_name_cmd_opt,
+			.descript = "Name of the eth interface to use (first interface)",
 		},
 		{
 			.is_mandatory = false,
 			.option = "mac-addr",
 			.name = "mac",
 			.type = 's',
-			.dest = (void *)&mac_addr_cmd_opt,
-			.descript = "MAC address",
+			.dest = (void *)&eth_context_data_0.mac_addr_cmd_opt,
+			.descript = "MAC address (first interface)",
 		},
 #ifdef CONFIG_NET_IPV4
 		{
@@ -669,26 +615,27 @@ static void add_native_tap_options(void)
 			.option = "ipv4-addr",
 			.name = "ipv4",
 			.type = 's',
-			.dest = (void *)&ipv4_addr_cmd_opt,
-			.descript = "IPv4 address",
+			.dest = (void *)&eth_context_data_0.ipv4_addr_cmd_opt,
+			.descript = "IPv4 address (first interface)",
 		},
 		{
 			.is_mandatory = false,
 			.option = "ipv4-gw",
 			.name = "ipv4",
 			.type = 's',
-			.dest = (void *)&ipv4_gw_cmd_opt,
-			.descript = "IPv4 gateway",
+			.dest = (void *)&eth_context_data_0.ipv4_gw_cmd_opt,
+			.descript = "IPv4 gateway (first interface)",
 		},
 		{
 			.is_mandatory = false,
 			.option = "ipv4-nm",
 			.name = "ipv4",
 			.type = 's',
-			.dest = (void *)&ipv4_nm_cmd_opt,
-			.descript = "IPv4 netmask",
+			.dest = (void *)&eth_context_data_0.ipv4_nm_cmd_opt,
+			.descript = "IPv4 netmask (first interface)",
 		},
 #endif
+		DT_INST_FOREACH_STATUS_OKAY(NATIVE_TAP_COMMAND_LINE_OPTS)
 		ARG_TABLE_ENDMARKER,
 	};
 

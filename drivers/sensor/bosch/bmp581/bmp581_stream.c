@@ -8,6 +8,7 @@
 #include <zephyr/sys/atomic.h>
 #include <zephyr/sys/check.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/sensor_clock.h>
 
 #include "bmp581.h"
 #include "bmp581_stream.h"
@@ -94,7 +95,7 @@ static void bmp581_event_handler(const struct device *dev)
 	uint32_t buf_len = 0;
 	int err;
 
-	CHECKIF(!data->stream.iodev_sqe || FIELD_GET(RTIO_SQE_CANCELED, iodev_sqe->sqe.flags)) {
+	CHECKIF(!data->stream.iodev_sqe || rtio_iodev_sqe_is_canceled(iodev_sqe)) {
 
 		uint8_t val = 0;
 
@@ -116,6 +117,14 @@ static void bmp581_event_handler(const struct device *dev)
 	CHECKIF(atomic_cas(&data->stream.state, BMP581_STREAM_ON, BMP581_STREAM_BUSY) == false) {
 		LOG_WRN("Callback triggered while stream is busy. Ignoring request");
 		return;
+	}
+
+	uint64_t cycles;
+
+	if (sensor_clock_get_cycles(&cycles) == 0) {
+		data->stream.timestamp = sensor_clock_cycles_to_ns(cycles);
+	} else {
+		data->stream.timestamp = 0;
 	}
 
 	if ((data->stream.enabled_mask & BMP581_EVENT_DRDY) != 0) {
@@ -329,8 +338,8 @@ void bmp581_stream_submit(const struct device *dev,
 		int_src_sqe->flags |= RTIO_SQE_CHAINED;
 
 		val = BMP5_SET_BITSLICE(0, BMP5_INT_MODE, BMP5_INT_MODE_PULSED);
-		val = BMP5_SET_BITSLICE(val, BMP5_INT_POL, BMP5_INT_POL_ACTIVE_HIGH);
-		val = BMP5_SET_BITSLICE(val, BMP5_INT_OD, BMP5_INT_OD_PUSHPULL);
+		val = BMP5_SET_BITSLICE(val, BMP5_INT_POL, cfg->int_polarity);
+		val = BMP5_SET_BITSLICE(val, BMP5_INT_OD, cfg->int_open_drain);
 		val = BMP5_SET_BITSLICE(val, BMP5_INT_EN, 1);
 
 		err = bmp581_prep_reg_write_rtio_async(&cfg->bus, BMP5_REG_INT_CONFIG, &val, 1,

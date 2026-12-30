@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025 GigaDevice Semiconductor Inc.
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -28,12 +28,12 @@
 		};
 	};
 
-	soc {
-		sram0: memory@20000000 {
-			compatible = "mmio-sram";
-			reg = <0x20000000 DT_SIZE_K(12)>;
-		};
+	sram0: memory@20000000 {
+		compatible = "mmio-sram";
+		reg = <0x20000000 DT_SIZE_K(12)>;
+	};
 
+	soc {
 		rcu: reset-clock-controller@40021000 {
 			compatible = "gd,gd32-rcu";
 			reg = <0x40021000 0x400>;
@@ -58,11 +58,15 @@
 
 			#address-cells = <1>;
 			#size-cells = <1>;
+			ranges;
 
 			flash0: flash@8000000 {
 				compatible = "gd,gd32-nv-flash-v1", "soc-nv-flash";
 				write-block-size = <2>;
 				max-erase-time-ms = <40>;
+				page-size = <DT_SIZE_K(1)>;
+				#address-cells = <1>;
+				#size-cells = <1>;
 			};
 		};
 
@@ -107,9 +111,9 @@
 			reg = <0x40010400 0x400>;
 			num-lines = <24>;
 			interrupts = <5 0>, <6 0>, <7 0>, <8 0>,
-					<9 0>, <24 0>, <31 0>;
+				     <9 0>, <24 0>, <31 0>;
 			interrupt-names = "line0", "line1", "line2", "line3",
-						"line4", "line5-9", "line10-15";
+					  "line4", "line5-9", "line10-15";
 			status = "okay";
 		};
 

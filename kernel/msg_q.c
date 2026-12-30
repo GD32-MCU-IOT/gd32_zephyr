@@ -11,12 +11,12 @@
 
 
 #include <zephyr/kernel.h>
-#include <zephyr/kernel_structs.h>
 
 #include <zephyr/toolchain.h>
 #include <zephyr/linker/sections.h>
 #include <string.h>
 #include <ksched.h>
+#include <scheduler.h>
 #include <wait_q.h>
 #include <zephyr/sys/dlist.h>
 #include <zephyr/sys/math_extras.h>
@@ -26,10 +26,10 @@
 #include <zephyr/sys/check.h>
 
 #ifdef CONFIG_OBJ_CORE_MSGQ
-static struct k_obj_type obj_type_msgq;
+K_OBJ_TYPE_DEFINE(obj_type_msgq, k_msgq, K_OBJ_TYPE_MSGQ_ID, NULL);
 #endif /* CONFIG_OBJ_CORE_MSGQ */
 
-static inline bool handle_poll_events(struct k_msgq *msgq)
+static inline bool msgq_handle_poll_events(struct k_msgq *msgq)
 {
 #ifdef CONFIG_POLL
 	return z_handle_obj_poll_events(&msgq->poll_events,
@@ -107,24 +107,46 @@ int z_vrfy_k_msgq_alloc_init(struct k_msgq *msgq, size_t msg_size,
 #include <zephyr/syscalls/k_msgq_alloc_init_mrsh.c>
 #endif /* CONFIG_USERSPACE */
 
-int k_msgq_cleanup(struct k_msgq *msgq)
+int z_msgq_cleanup(struct k_msgq *msgq, __maybe_unused bool locked)
 {
-	int ret = 0;
 	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_msgq, cleanup, msgq);
 
-	CHECKIF(z_waitq_head(&msgq->wait_q) != NULL) {
+	int ret = 0;
+	bool freed = false;
+	k_spinlock_key_t key = k_spin_lock(&msgq->lock);
+
+	CHECKIF(locked && (z_waitq_head_locked(&msgq->wait_q) != NULL)) {
 		ret = -EBUSY;
-		goto exit;
+		goto out;
+	}
+
+	CHECKIF(!locked && (z_waitq_head(&msgq->wait_q) != NULL)) {
+		ret = -EBUSY;
+		goto out;
 	}
 
 	if ((msgq->flags & K_MSGQ_FLAG_ALLOC) != 0U) {
 		k_free(msgq->buffer_start);
 		msgq->flags &= ~K_MSGQ_FLAG_ALLOC;
+		freed = true;
 	}
 
-exit:
+out:
+	k_spin_unlock(&msgq->lock, key);
+
+#ifdef CONFIG_OBJ_CORE_MSGQ
+	if (freed) {
+		k_obj_core_unlink(K_OBJ_CORE(msgq));
+	}
+#endif /* CONFIG_OBJ_CORE_MSGQ */
+
 	SYS_PORT_TRACING_OBJ_FUNC_EXIT(k_msgq, cleanup, msgq, ret);
 	return ret;
+}
+
+int k_msgq_cleanup(struct k_msgq *msgq)
+{
+	return z_msgq_cleanup(msgq, false);
 }
 
 static inline int put_msg_in_queue(struct k_msgq *msgq, const void *data,
@@ -132,7 +154,7 @@ static inline int put_msg_in_queue(struct k_msgq *msgq, const void *data,
 {
 	__ASSERT(!arch_is_in_isr() || K_TIMEOUT_EQ(timeout, K_NO_WAIT), "");
 
-	struct k_thread *pending_thread;
+	struct k_thread *pending_thread = NULL;
 	k_spinlock_key_t key;
 	int result;
 	bool resched = false;
@@ -146,31 +168,51 @@ static inline int put_msg_in_queue(struct k_msgq *msgq, const void *data,
 	}
 
 	if (msgq->used_msgs < msgq->max_msgs) {
-		/* message queue isn't full */
-		pending_thread = z_unpend_first_thread(&msgq->wait_q);
-		if (unlikely(pending_thread != NULL)) {
-			resched = true;
+		/* message queue isn't full. Try to hand the message
+		 * directly to the longest-waiting receiver, atomically
+		 * under the scheduler's spinlock so a racing in-flight timeout
+		 * handler cannot wake the receiver before the message
+		 * has been copied into its buffer.
+		 */
+		LOCK_SCHED_SPINLOCK {
+			pending_thread = z_unpend_first_thread_locked(&msgq->wait_q);
+			if (pending_thread != NULL) {
+				/* copy into the receiver's buffer */
+				(void)memcpy(pending_thread->base.swap_data, data,
+					     msgq->msg_size);
+				arch_thread_return_value_set(pending_thread, 0);
+				z_sched_ready_locked(pending_thread);
+				resched = true;
+			}
+		}
+		if (pending_thread == NULL) {
+			size_t msg_size = msgq->msg_size;
+			char *slot;
 
-			/* give message to waiting thread */
-			(void)memcpy(pending_thread->base.swap_data, data, msgq->msg_size);
-			/* wake up waiting thread */
-			arch_thread_return_value_set(pending_thread, 0);
-			z_ready_thread(pending_thread);
-		} else {
 			__ASSERT_NO_MSG((msgq->write_ptr >= msgq->buffer_start) &&
 					(msgq->write_ptr <= (msgq->buffer_end - 1)) &&
 					((size_t)(uintptr_t)(msgq->buffer_end - msgq->write_ptr) >=
 						msgq->msg_size));
+			/*
+			 * Pick the slot and update the ring state from
+			 * registers first: the compiler cannot tell that the
+			 * copy leaves the queue fields alone, so copying last
+			 * saves it re-reading them afterwards.
+			 */
 			if (put_at_back) {
 				/*
 				 * to write a message to the back of the queue,
-				 * copy the message and increment write_ptr
+				 * take the slot write_ptr points at and
+				 * advance write_ptr past it
 				 */
-				(void)memcpy(msgq->write_ptr, (char *)data, msgq->msg_size);
-				msgq->write_ptr += msgq->msg_size;
-				if (msgq->write_ptr == msgq->buffer_end) {
-					msgq->write_ptr = msgq->buffer_start;
+				char *next;
+
+				slot = msgq->write_ptr;
+				next = slot + msg_size;
+				if (next == msgq->buffer_end) {
+					next = msgq->buffer_start;
 				}
+				msgq->write_ptr = next;
 			} else {
 				/*
 				 * to write a message to the head of the queue,
@@ -178,14 +220,16 @@ static inline int put_msg_in_queue(struct k_msgq *msgq, const void *data,
 				 * space at the front of the queue) then copy
 				 * the message to the newly created space.
 				 */
-				if (msgq->read_ptr == msgq->buffer_start) {
-					msgq->read_ptr = msgq->buffer_end;
+				slot = msgq->read_ptr;
+				if (slot == msgq->buffer_start) {
+					slot = msgq->buffer_end;
 				}
-				msgq->read_ptr -= msgq->msg_size;
-				(void)memcpy(msgq->read_ptr, (char *)data, msgq->msg_size);
+				slot -= msg_size;
+				msgq->read_ptr = slot;
 			}
 			msgq->used_msgs++;
-			resched = handle_poll_events(msgq);
+			(void)memcpy(slot, data, msg_size);
+			resched = msgq_handle_poll_events(msgq);
 		}
 		result = 0;
 	} else if (K_TIMEOUT_EQ(timeout, K_NO_WAIT)) {
@@ -290,37 +334,51 @@ int z_impl_k_msgq_get(struct k_msgq *msgq, void *data, k_timeout_t timeout)
 
 	SYS_PORT_TRACING_OBJ_FUNC_ENTER(k_msgq, get, msgq, timeout);
 
-	if (msgq->used_msgs > 0U) {
-		/* take first available message from queue */
-		(void)memcpy((char *)data, msgq->read_ptr, msgq->msg_size);
-		msgq->read_ptr += msgq->msg_size;
-		if (msgq->read_ptr == msgq->buffer_end) {
-			msgq->read_ptr = msgq->buffer_start;
+	if (likely(msgq->used_msgs > 0U)) {
+		size_t msg_size = msgq->msg_size;
+		char *slot = msgq->read_ptr;
+		char *next = slot + msg_size;
+
+		/* drop the message from the queue, then copy it out */
+		if (next == msgq->buffer_end) {
+			next = msgq->buffer_start;
 		}
+		msgq->read_ptr = next;
 		msgq->used_msgs--;
 
-		/* handle first thread waiting to write (if any) */
-		pending_thread = z_unpend_first_thread(&msgq->wait_q);
-		if (unlikely(pending_thread != NULL)) {
-			SYS_PORT_TRACING_OBJ_FUNC_BLOCKING(k_msgq, get, msgq, timeout);
+		(void)memcpy(data, slot, msg_size);
 
-			/* add thread's message to queue */
-			__ASSERT_NO_MSG((msgq->write_ptr >= msgq->buffer_start) &&
-					(msgq->write_ptr <= (msgq->buffer_end - 1)) &&
-					((size_t)(uintptr_t)(msgq->buffer_end - msgq->write_ptr) >=
-						msgq->msg_size));
-			(void)memcpy(msgq->write_ptr, (char *)pending_thread->base.swap_data,
-			       msgq->msg_size);
-			msgq->write_ptr += msgq->msg_size;
-			if (msgq->write_ptr == msgq->buffer_end) {
-				msgq->write_ptr = msgq->buffer_start;
+		/* sanity-check write_ptr in case we hand the slot to a sender */
+		__ASSERT_NO_MSG((msgq->write_ptr >= msgq->buffer_start) &&
+				(msgq->write_ptr <= (msgq->buffer_end - 1)) &&
+				((size_t)(uintptr_t)(msgq->buffer_end - msgq->write_ptr) >=
+					msgq->msg_size));
+
+		/* handle first thread waiting to write (if any). Done
+		 * atomically under the scheduler's spinlock so we read the
+		 * sender's swap_data and complete the wake before any
+		 * racing in-flight timeout handler can wake the sender.
+		 */
+		LOCK_SCHED_SPINLOCK {
+			pending_thread = z_unpend_first_thread_locked(&msgq->wait_q);
+			if (pending_thread != NULL) {
+				SYS_PORT_TRACING_OBJ_FUNC_BLOCKING(k_msgq, get, msgq, timeout);
+
+				/* add the sender's pending message to the queue */
+				slot = msgq->write_ptr;
+				next = slot + msg_size;
+				if (next == msgq->buffer_end) {
+					next = msgq->buffer_start;
+				}
+				msgq->write_ptr = next;
+				msgq->used_msgs++;
+
+				(void)memcpy(slot, pending_thread->base.swap_data, msg_size);
+
+				arch_thread_return_value_set(pending_thread, 0);
+				z_sched_ready_locked(pending_thread);
+				resched = true;
 			}
-			msgq->used_msgs++;
-
-			/* wake up waiting thread */
-			arch_thread_return_value_set(pending_thread, 0);
-			z_ready_thread(pending_thread);
-			resched = true;
 		}
 		result = 0;
 	} else if (K_TIMEOUT_EQ(timeout, K_NO_WAIT)) {
@@ -369,7 +427,7 @@ int z_impl_k_msgq_peek(struct k_msgq *msgq, void *data)
 
 	if (msgq->used_msgs > 0U) {
 		/* take first available message from queue */
-		(void)memcpy((char *)data, msgq->read_ptr, msgq->msg_size);
+		(void)memcpy(data, msgq->read_ptr, msgq->msg_size);
 		result = 0;
 	} else {
 		/* don't wait for a message to become available */
@@ -443,7 +501,6 @@ static inline int z_vrfy_k_msgq_peek_at(struct k_msgq *msgq, void *data, uint32_
 void z_impl_k_msgq_purge(struct k_msgq *msgq)
 {
 	k_spinlock_key_t key;
-	struct k_thread *pending_thread;
 	bool resched = false;
 
 	key = k_spin_lock(&msgq->lock);
@@ -451,11 +508,7 @@ void z_impl_k_msgq_purge(struct k_msgq *msgq)
 	SYS_PORT_TRACING_OBJ_FUNC(k_msgq, purge, msgq);
 
 	/* wake up any threads that are waiting to write */
-	for (pending_thread = z_unpend_first_thread(&msgq->wait_q);
-	     pending_thread != NULL;
-	     pending_thread = z_unpend_first_thread(&msgq->wait_q)) {
-		arch_thread_return_value_set(pending_thread, -ENOMSG);
-		z_ready_thread(pending_thread);
+	while (z_sched_wake(&msgq->wait_q, -ENOMSG, NULL)) {
 		resched = true;
 	}
 
@@ -492,25 +545,3 @@ static inline uint32_t z_vrfy_k_msgq_num_used_get(struct k_msgq *msgq)
 #include <zephyr/syscalls/k_msgq_num_used_get_mrsh.c>
 
 #endif /* CONFIG_USERSPACE */
-
-#ifdef CONFIG_OBJ_CORE_MSGQ
-static int init_msgq_obj_core_list(void)
-{
-	/* Initialize msgq object type */
-
-	z_obj_type_init(&obj_type_msgq, K_OBJ_TYPE_MSGQ_ID,
-			offsetof(struct k_msgq, obj_core));
-
-	/* Initialize and link statically defined message queues */
-
-	STRUCT_SECTION_FOREACH(k_msgq, msgq) {
-		k_obj_core_init_and_link(K_OBJ_CORE(msgq), &obj_type_msgq);
-	}
-
-	return 0;
-};
-
-SYS_INIT(init_msgq_obj_core_list, PRE_KERNEL_1,
-	 CONFIG_KERNEL_INIT_PRIORITY_OBJECTS);
-
-#endif /* CONFIG_OBJ_CORE_MSGQ */

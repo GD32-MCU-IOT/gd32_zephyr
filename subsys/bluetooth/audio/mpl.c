@@ -18,29 +18,30 @@
 #include <zephyr/bluetooth/audio/mcs.h>
 #include <zephyr/bluetooth/audio/media_proxy.h>
 #include <zephyr/bluetooth/bluetooth.h>
-#include <zephyr/bluetooth/services/ots.h>
 #include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/data.h>
+#include <zephyr/bluetooth/services/ots.h>
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/kernel.h>
 #include <zephyr/logging/log.h>
 #include <zephyr/net_buf.h>
 #include <zephyr/sys/__assert.h>
 #include <zephyr/sys/atomic.h>
-#include <zephyr/sys/util.h>
 #include <zephyr/sys/time_units.h>
+#include <zephyr/sys/util.h>
 #include <zephyr/sys/util_macro.h>
 #include <zephyr/toolchain.h>
 
-#include "media_proxy_internal.h"
 #include "mcs_internal.h"
+#include "media_proxy_internal.h"
 #include "mpl_internal.h"
 
 LOG_MODULE_REGISTER(bt_mpl, CONFIG_BT_MPL_LOG_LEVEL);
 
-#define TRACK_STATUS_INVALID 0x00
-#define TRACK_STATUS_VALID 0x01
+#define TRACK_STATUS_INVALID 0x00U
+#define TRACK_STATUS_VALID 0x01U
 
-#define TRACK_POS_WORK_DELAY_MS 1000
+#define TRACK_POS_WORK_DELAY_MS 1000U
 #define TRACK_POS_WORK_DELAY    K_MSEC(TRACK_POS_WORK_DELAY_MS)
 
 #define PLAYBACK_SPEED_PARAM_DEFAULT MEDIA_PROXY_PLAYBACK_SPEED_UNITY
@@ -56,100 +57,100 @@ static struct mpl_tseg seg_2;
 static struct mpl_tseg seg_3;
 
 static struct mpl_tseg seg_1 = {
-	.name_len = 5,
+	.name_len = 5U,
 	.name	  = "Start",
-	.pos	  = 0,
+	.pos	  = 0, /* Will be updated to a value relative to the track duration */
 	.prev	  = NULL,
 	.next	  = &seg_2,
 };
 
 static struct mpl_tseg seg_2 = {
-	.name_len = 6,
+	.name_len = 6U,
 	.name	  = "Middle",
-	.pos	  = 2000,
+	.pos	  = 0, /* Will be updated to a value relative to the track duration */
 	.prev	  = &seg_1,
 	.next	  = &seg_3,
 };
 
 static struct mpl_tseg seg_3 = {
-	.name_len = 3,
+	.name_len = 3U,
 	.name	  = "End",
-	.pos	  = 5000,
+	.pos	  = 0, /* Will be updated to a value relative to the track duration */
 	.prev	  = &seg_2,
 	.next	  = NULL,
 };
 
 static struct mpl_track track_1_2;
 static struct mpl_track track_1_3;
-static struct mpl_track track_1_4;
-static struct mpl_track track_1_5;
+static struct mpl_track track_2_1;
+static struct mpl_track track_2_2;
+static struct mpl_track track_2_3;
+static struct mpl_track track_2_4;
+static struct mpl_track track_2_5;
 
 /* Tracks */
 static struct mpl_track track_1_1 = {
-	.title	     = "Interlude #1 (Song for Alison)",
-	.duration    = 6300,
+	.title	     = "Track 1.1",
+	.duration    = 30000,
 	.segment     = &seg_1,
 	.prev	     = NULL,
 	.next	     = &track_1_2,
 };
 
-
 static struct mpl_track track_1_2 = {
-	.title	     = "Interlude #2 (For Bobbye)",
-	.duration    = 7500,
-	.segment     = NULL,
+	.title	     = "Track 1.2",
+	.duration    = 30000,
+	.segment     = &seg_1,
 	.prev	     = &track_1_1,
 	.next	     = &track_1_3,
 };
 
 static struct mpl_track track_1_3 = {
-	.title	     = "Interlude #3 (Levanto Seventy)",
-	.duration    = 7800,
-	.segment     = NULL,
+	.title	     = "Track 1.3",
+	.duration    = 30000,
+	.segment     = &seg_1,
 	.prev	     = &track_1_2,
-	.next	     = &track_1_4,
-};
-
-static struct mpl_track track_1_4 = {
-	.title	     = "Interlude #4 (Vesper Dreams)",
-	.duration    = 13500,
-	.segment     = NULL,
-	.prev	     = &track_1_3,
-	.next	     = &track_1_5,
-};
-
-static struct mpl_track track_1_5 = {
-	.title	     = "Interlude #5 (Shasti)",
-	.duration    = 7500,
-	.segment     = NULL,
-	.prev	     = &track_1_4,
 	.next	     = NULL,
 };
 
-static struct mpl_track track_2_2;
-static struct mpl_track track_2_3;
-
 static struct mpl_track track_2_1 = {
-	.title	     = "Track 2.1",
-	.duration    = 30000,
-	.segment     = NULL,
+	.title	     = "Interlude #1 (Song for Alison)",
+	.duration    = 6300,
+	.segment     = &seg_1,
 	.prev	     = NULL,
 	.next	     = &track_2_2,
 };
 
+
 static struct mpl_track track_2_2 = {
-	.title	     = "Track 2.2",
-	.duration    = 30000,
-	.segment     = NULL,
+	.title	     = "Interlude #2 (For Bobbye)",
+	.duration    = 7500,
+	.segment     = &seg_1,
 	.prev	     = &track_2_1,
 	.next	     = &track_2_3,
 };
 
 static struct mpl_track track_2_3 = {
-	.title	     = "Track 2.3",
-	.duration    = 30000,
-	.segment     = NULL,
+	.title	     = "Interlude #3 (Levanto Seventy)",
+	.duration    = 7800,
+	.segment     = &seg_1,
 	.prev	     = &track_2_2,
+	.next	     = &track_2_4,
+};
+
+static struct mpl_track track_2_4 = {
+	.title	     = "Interlude #4 (Vesper Dreams)",
+	.duration    = 13500,
+	.segment     = &seg_1,
+	.prev	     = &track_2_3,
+	.next	     = &track_2_5,
+};
+
+static struct mpl_track track_2_5 = {
+	.title	     = "Interlude #5 (Shasti)",
+	.duration    = 7500,
+	.segment     = &seg_1,
+	.prev	     = &track_2_4,
 	.next	     = NULL,
 };
 
@@ -159,7 +160,7 @@ static struct mpl_track track_3_3;
 static struct mpl_track track_3_1 = {
 	.title	     = "Track 3.1",
 	.duration    = 30000,
-	.segment     = NULL,
+	.segment     = &seg_1,
 	.prev	     = NULL,
 	.next	     = &track_3_2,
 };
@@ -167,7 +168,7 @@ static struct mpl_track track_3_1 = {
 static struct mpl_track track_3_2 = {
 	.title	     = "Track 3.2",
 	.duration    = 30000,
-	.segment     = NULL,
+	.segment     = &seg_1,
 	.prev	     = &track_3_1,
 	.next	     = &track_3_3,
 };
@@ -175,7 +176,7 @@ static struct mpl_track track_3_2 = {
 static struct mpl_track track_3_3 = {
 	.title	     = "Track 3.3",
 	.duration    = 30000,
-	.segment     = NULL,
+	.segment     = &seg_1,
 	.prev	     = &track_3_2,
 	.next	     = NULL,
 };
@@ -185,7 +186,7 @@ static struct mpl_track track_4_2;
 static struct mpl_track track_4_1 = {
 	.title	     = "Track 4.1",
 	.duration    = 30000,
-	.segment     = NULL,
+	.segment     = &seg_1,
 	.prev	     = NULL,
 	.next	     = &track_4_2,
 };
@@ -193,7 +194,7 @@ static struct mpl_track track_4_1 = {
 static struct mpl_track track_4_2 = {
 	.title	     = "Track 4.2",
 	.duration    = 30000,
-	.segment     = NULL,
+	.segment     = &seg_1,
 	.prev	     = &track_4_1,
 	.next	     = NULL,
 };
@@ -205,7 +206,7 @@ static struct mpl_group group_4;
 static struct mpl_group group_p;
 
 static struct mpl_group group_1 = {
-	.title  = "Joe Pass - Guitar Interludes",
+	.title  = "Group 1",
 	.track	= &track_1_1,
 	.parent = &group_p,
 	.prev	= NULL,
@@ -213,7 +214,7 @@ static struct mpl_group group_1 = {
 };
 
 static struct mpl_group group_2 = {
-	.title  = "Group 2",
+	.title  = "Joe Pass - Guitar Interludes",
 	.track	= &track_2_2,
 	.parent = &group_p,
 	.prev	= &group_1,
@@ -257,7 +258,7 @@ static struct mpl_mediaplayer media_player = {
 				    MEDIA_PROXY_PLAYING_ORDERS_SUPPORTED_INORDER_REPEAT,
 	.opcodes_supported	  = 0x001fffff, /* All opcodes */
 #ifdef CONFIG_BT_MPL_OBJECTS
-	.search_results_id	  = 0,
+	.search_results_id	  = 0U,
 	.calls = { 0 },
 #endif /* CONFIG_BT_MPL_OBJECTS */
 	.next_track_set           = false
@@ -265,6 +266,7 @@ static struct mpl_mediaplayer media_player = {
 
 static void set_track_position(int32_t position);
 static void set_relative_track_position(int32_t rel_pos);
+static void set_track_segment(struct mpl_track *track);
 static void do_track_change_notifications(struct mpl_mediaplayer *pl);
 static void do_group_change_notifications(struct mpl_mediaplayer *pl);
 
@@ -313,7 +315,7 @@ struct obj_t {
 };
 
 static struct obj_t obj = {
-	.selected_id = 0,
+	.selected_id = 0U,
 	.add_type = MPL_OBJ_NONE,
 	.add_track = NULL,
 	.content = NET_BUF_SIMPLE(CONFIG_BT_MPL_MAX_OBJ_SIZE),
@@ -331,9 +333,8 @@ static int setup_icon_object(void)
 	net_buf_simple_reset(obj.content);
 
 	/* Size may be larger than what fits in 8 bits, use 16-bit for index */
-	for (index = 0, k = 0;
-	     index < MIN(CONFIG_BT_MPL_MAX_OBJ_SIZE,
-			 CONFIG_BT_MPL_ICON_BITMAP_SIZE);
+	for (index = 0U, k = 0U;
+	     index < MIN(CONFIG_BT_MPL_MAX_OBJ_SIZE, CONFIG_BT_MPL_ICON_BITMAP_SIZE);
 	     index++, k++) {
 		net_buf_simple_add_u8(obj.content, k);
 	}
@@ -349,7 +350,7 @@ static uint32_t setup_segments_object(struct mpl_track *track)
 	net_buf_simple_reset(obj.content);
 
 	if (seg) {
-		uint32_t tot_size = 0;
+		uint32_t tot_size = 0U;
 
 		while (seg->prev) {
 			seg = seg->prev;
@@ -393,10 +394,8 @@ static uint32_t setup_track_object(void)
 	net_buf_simple_reset(obj.content);
 
 	/* Size may be larger than what fits in 8 bits, use 16-bit for index */
-	for (index = 0, k = 0;
-	     index < MIN(CONFIG_BT_MPL_MAX_OBJ_SIZE,
-			 CONFIG_BT_MPL_TRACK_MAX_SIZE);
-	     index++, k++) {
+	for (index = 0U, k = 0U;
+	     index < MIN(CONFIG_BT_MPL_MAX_OBJ_SIZE, CONFIG_BT_MPL_TRACK_MAX_SIZE); index++, k++) {
 		net_buf_simple_add_u8(obj.content, k);
 	}
 
@@ -890,6 +889,14 @@ static void do_prev_segment(struct mpl_mediaplayer *pl)
 	LOG_DBG("Segment name after: %s", pl->group->track->segment->name);
 }
 
+static void set_current_track(struct mpl_mediaplayer *pl, struct mpl_track *track)
+{
+	pl->group->track = track;
+	pl->track_pos = 0;
+	set_track_segment(track);
+	do_track_change_notifications(pl);
+}
+
 static void do_next_segment(struct mpl_mediaplayer *pl)
 {
 	LOG_DBG("Segment name before: %s", pl->group->track->segment->name);
@@ -971,9 +978,7 @@ static void do_prev_track(struct mpl_mediaplayer *pl)
 #endif /* CONFIG_BT_MPL_OBJECTS */
 
 	if (pl->group->track->prev != NULL) {
-		pl->group->track = pl->group->track->prev;
-		pl->track_pos = 0;
-		do_track_change_notifications(pl);
+		set_current_track(pl, pl->group->track->prev);
 	} else {
 		/* For previous track, the position is reset to 0 */
 		/* even if we stay at the same track (goto start of */
@@ -994,9 +999,7 @@ static void do_next_track_normal_order(struct mpl_mediaplayer *pl)
 #endif /* CONFIG_BT_MPL_OBJECTS */
 
 	if (pl->group->track->next != NULL) {
-		pl->group->track = pl->group->track->next;
-		pl->track_pos = 0;
-		do_track_change_notifications(pl);
+		set_current_track(pl, pl->group->track->next);
 	}
 
 #ifdef CONFIG_BT_MPL_OBJECTS
@@ -1018,13 +1021,10 @@ static void do_next_track_next_track_set(struct mpl_mediaplayer *pl)
 		do_group_change_notifications(pl);
 	}
 
-	pl->group->track = pl->next.track;
-
+	set_current_track(pl, pl->next.track);
 	pl->next.track = NULL;
 	pl->next.group = NULL;
 	pl->next_track_set = false;
-	pl->track_pos = 0;
-	do_track_change_notifications(pl);
 }
 
 static void do_next_track(struct mpl_mediaplayer *pl)
@@ -1053,8 +1053,7 @@ static void do_first_track(struct mpl_mediaplayer *pl, bool group_change)
 
 	/* Notify about new track */
 	if (group_change || track_changed) {
-		media_player.track_pos = 0;
-		do_track_change_notifications(&media_player);
+		set_current_track(pl, pl->group->track);
 	} else {
 		/* For first track, the position is reset to 0 even */
 		/* if we stay at the same track (goto start of track) */
@@ -1074,17 +1073,15 @@ static void do_last_track(struct mpl_mediaplayer *pl)
 
 	if (pl->group->track->next != NULL) {
 		pl->group->track = pl->group->track->next;
-		media_player.track_pos = 0;
-		do_track_change_notifications(&media_player);
-	} else {
+		while (pl->group->track->next != NULL) {
+			pl->group->track = pl->group->track->next;
+		}
 
+		set_current_track(pl, pl->group->track);
+	} else {
 		/* For last track, the position is reset to 0 even */
 		/* if we stay at the same track (goto start of track) */
 		set_track_position(0);
-	}
-
-	while (pl->group->track->next != NULL) {
-		pl->group->track = pl->group->track->next;
 	}
 
 #ifdef CONFIG_BT_MPL_OBJECTS
@@ -1138,8 +1135,7 @@ static void do_goto_track(struct mpl_mediaplayer *pl, int32_t tracknum)
 	/* The track has changed if we have moved more in one direction */
 	/* than in the other */
 	if (count != 0) {
-		media_player.track_pos = 0;
-		do_track_change_notifications(&media_player);
+		set_current_track(&media_player, pl->group->track);
 	} else {
 		/* For goto track, the position is reset to 0 */
 		/* even if we stay at the same track (goto */
@@ -1377,27 +1373,14 @@ static uint8_t inactive_state_command_handler(const struct mpl_cmd *command)
 	case MEDIA_PROXY_OP_FAST_FORWARD:
 	case MEDIA_PROXY_OP_STOP:
 	case MEDIA_PROXY_OP_MOVE_RELATIVE:
+	case MEDIA_PROXY_OP_PREV_TRACK:
+	case MEDIA_PROXY_OP_NEXT_TRACK:
 	case MEDIA_PROXY_OP_PREV_SEGMENT:
 	case MEDIA_PROXY_OP_NEXT_SEGMENT:
 	case MEDIA_PROXY_OP_FIRST_SEGMENT:
 	case MEDIA_PROXY_OP_LAST_SEGMENT:
 	case MEDIA_PROXY_OP_GOTO_SEGMENT:
 		result_code = MEDIA_PROXY_CMD_PLAYER_INACTIVE;
-		break;
-	case MEDIA_PROXY_OP_PREV_TRACK:
-		do_prev_track(&media_player);
-		mpl_set_state(MEDIA_PROXY_STATE_PAUSED);
-		break;
-	case MEDIA_PROXY_OP_NEXT_TRACK:
-		/* TODO:
-		 * The case where the next track has been set explicitly breaks somewhat
-		 * with the "next" order hardcoded into the group and track structure
-		 */
-		do_next_track(&media_player);
-
-		/* For next track, the position is kept if the track */
-		/* does not change */
-		mpl_set_state(MEDIA_PROXY_STATE_PAUSED);
 		break;
 	case MEDIA_PROXY_OP_FIRST_TRACK:
 		do_first_track(&media_player, false);
@@ -1964,6 +1947,21 @@ static const char *get_player_name(void)
 	return media_player.name;
 }
 
+static void set_player_name(const char *name)
+{
+	size_t len = strlen(name);
+
+	if (len >= sizeof(media_player.name)) {
+		LOG_DBG("Media Player Name is too long: %zu", len);
+		return;
+	}
+
+	if (strcmp(media_player.name, name) != 0) {
+		(void)memcpy(media_player.name, name, len + 1U);
+		media_proxy_pl_name_cb(media_player.name);
+	}
+}
+
 #ifdef CONFIG_BT_MPL_OBJECTS
 static uint64_t get_icon_id(void)
 {
@@ -2031,7 +2029,7 @@ static void set_track_position(int32_t position)
 		 * not be notified when the Media State is set to “Playing” and playback happens
 		 * at a constant speed.
 		 */
-		if (media_player.state != MEDIA_PROXY_STATE_PLAYING) {
+		if (media_player.state != MEDIA_PROXY_STATE_PLAYING || new_pos == 0) {
 			media_proxy_pl_track_position_cb(new_pos);
 		}
 	}
@@ -2048,16 +2046,113 @@ static void set_relative_track_position(int32_t rel_pos)
 	set_track_position((int32_t)pos);
 }
 
+/*
+ * Set segment start positions from the current track duration.
+ *
+ * The current track segment is reset to the first segment object.
+ * The first segment starts at 0, and each following segment is placed at an
+ * equal fraction of the track duration based on the number of segments.
+ */
+static void set_track_segment(struct mpl_track *track)
+{
+	struct mpl_tseg *seg;
+	struct mpl_tseg *first_seg;
+	int32_t segment_count;
+	int32_t step;
+	int32_t pos = 0;
+
+	__ASSERT(track != NULL, "Track cannot be NULL");
+	seg = track->segment;
+	__ASSERT(seg != NULL, "Track segment cannot be NULL");
+
+	/* Start from the first segment, even if the current segment has moved. */
+	first_seg = seg;
+	while (first_seg->prev != NULL) {
+		first_seg = first_seg->prev;
+	}
+	track->segment = first_seg;
+
+	/* Count total segments to calculate one uniform spacing value. */
+	segment_count = 1;
+	seg = first_seg->next;
+	while (seg != NULL) {
+		segment_count++;
+		seg = seg->next;
+	}
+
+	/* Distance between two neighboring segment start positions. */
+	step = track->duration / segment_count;
+	seg = first_seg;
+
+	while (seg != NULL) {
+		seg->pos = pos;
+		pos += step;
+		seg = seg->next;
+	}
+}
+
 static int8_t get_playback_speed(void)
 {
 	return media_player.playback_speed_param;
+}
+
+static int8_t get_supported_playback_speed(int8_t speed)
+{
+	if (speed > media_player.playback_speed_param) {
+		/* MCS spec section 3.8.1 states:
+		 * If the value written is not supported and is greater than the existing Playback
+		 * Speed characteristic, then the server should set the Playback Speed
+		 * characteristic to the next higher supported playback speed
+		 */
+		if (speed > MEDIA_PROXY_PLAYBACK_SPEED_UNITY) {
+			return MEDIA_PROXY_PLAYBACK_SPEED_DOUBLE;
+		} else if (speed > MEDIA_PROXY_PLAYBACK_SPEED_HALF) {
+			return MEDIA_PROXY_PLAYBACK_SPEED_UNITY;
+		} else if (speed > MEDIA_PROXY_PLAYBACK_SPEED_QUARTER) {
+			return MEDIA_PROXY_PLAYBACK_SPEED_HALF;
+		} else {
+			return MEDIA_PROXY_PLAYBACK_SPEED_QUARTER;
+		}
+	} else if (speed < media_player.playback_speed_param) {
+		/* MCS spec section 3.8.1 states:
+		 * If the value written is not supported and is less than the existing Playback
+		 * Speed characteristic, then the server should set the Playback Speed
+		 * characteristic to the next lower supported playback speed
+		 */
+		if (speed < MEDIA_PROXY_PLAYBACK_SPEED_HALF) {
+			return MEDIA_PROXY_PLAYBACK_SPEED_QUARTER;
+		} else if (speed < MEDIA_PROXY_PLAYBACK_SPEED_UNITY) {
+			return MEDIA_PROXY_PLAYBACK_SPEED_HALF;
+		} else if (speed < MEDIA_PROXY_PLAYBACK_SPEED_DOUBLE) {
+			return MEDIA_PROXY_PLAYBACK_SPEED_UNITY;
+		} else {
+			return MEDIA_PROXY_PLAYBACK_SPEED_DOUBLE;
+		}
+	} else {
+		return speed;
+	}
 }
 
 static void set_playback_speed(int8_t speed)
 {
 	/* Set new speed parameter and notify, if different from current */
 	if (speed != media_player.playback_speed_param) {
-		media_player.playback_speed_param = speed;
+		/* This MPL only supports MEDIA_PROXY_PLAYBACK_SPEED_QUARTER,
+		 * MEDIA_PROXY_PLAYBACK_SPEED_HALF, MEDIA_PROXY_PLAYBACK_SPEED_UNITY and
+		 * MEDIA_PROXY_PLAYBACK_SPEED_DOUBLE.
+		 * For unsupported values the MCS specification states:
+		 *
+		 * MCS spec section 3.8.1 states:
+		 * If the server does not support the value written, the server shall set
+		 * the Playback Speed characteristic to a supported value.
+		 */
+		int8_t supported_playback_speed = get_supported_playback_speed(speed);
+
+		if (speed != supported_playback_speed) {
+			LOG_DBG("Changed speed from %d to %d", speed, supported_playback_speed);
+		}
+
+		media_player.playback_speed_param = supported_playback_speed;
 		media_proxy_pl_playback_speed_cb(media_player.playback_speed_param);
 	}
 }
@@ -2091,12 +2186,10 @@ static void set_current_track_id(uint64_t id)
 			do_group_change_notifications(&media_player);
 
 			/* Group change implies track change (even if same track in other group) */
-			media_player.group->track = track;
-			do_track_change_notifications(&media_player);
+			set_current_track(&media_player, track);
 
 		} else if (media_player.group->track != track) {
-			media_player.group->track = track;
-			do_track_change_notifications(&media_player);
+			set_current_track(&media_player, track);
 		}
 		return;
 	}
@@ -2271,7 +2364,7 @@ static void parse_search(const struct mpl_search *search)
 	/* For now, just fake it. */
 
 	if (search_failed) {
-		media_player.search_results_id = 0;
+		media_player.search_results_id = 0U;
 		media_proxy_pl_search_cb(MEDIA_PROXY_SEARCH_FAILURE);
 	} else {
 		/* Use current group as search result for now */
@@ -2304,18 +2397,49 @@ static uint8_t get_content_ctrl_id(void)
 	return media_player.content_ctrl_id;
 }
 
-static void pos_work_cb(struct k_work *work)
+/** Calculates the new relative position depending on the state and seeking/playing speed factor
+ *
+ * @return New relative position in centiseconds (may be negative)
+ */
+static int32_t get_pos_diff_cs(void)
 {
-	const int32_t pos_diff_cs = TRACK_POS_WORK_DELAY_MS / 10; /* position is in centiseconds*/
-
-	ARG_UNUSED(work);
+	int32_t pos_diff_ms = TRACK_POS_WORK_DELAY_MS;
 
 	if (media_player.state == MEDIA_PROXY_STATE_SEEKING) {
 		/* When seeking, apply the seeking speed factor */
-		set_relative_track_position(pos_diff_cs * media_player.seeking_speed_factor);
+		pos_diff_ms *= media_player.seeking_speed_factor;
 	} else if (media_player.state == MEDIA_PROXY_STATE_PLAYING) {
-		set_relative_track_position(pos_diff_cs);
+		/* When playing, apply the playing speed */
+		switch (media_player.playback_speed_param) {
+		case MEDIA_PROXY_PLAYBACK_SPEED_QUARTER:
+			pos_diff_ms /= 4;
+			break;
+		case MEDIA_PROXY_PLAYBACK_SPEED_HALF:
+			pos_diff_ms /= 2;
+			break;
+		case MEDIA_PROXY_PLAYBACK_SPEED_UNITY:
+			/* no-op */
+			break;
+		case MEDIA_PROXY_PLAYBACK_SPEED_DOUBLE:
+			pos_diff_ms *= 2;
+			break;
+		default:
+			LOG_WRN("Unexpected playback_speed_param: %d",
+				media_player.playback_speed_param);
+			break;
+		}
+	} else {
+		LOG_ERR("Unexpected media_player.state: %u", media_player.state);
 	}
+
+	return pos_diff_ms / 10; /* position is in centiseconds*/
+}
+
+static void pos_work_cb(struct k_work *work)
+{
+	ARG_UNUSED(work);
+
+	set_relative_track_position(get_pos_diff_cs());
 
 	if (media_player.track_pos == media_player.group->track->duration) {
 		/* Go to next track */
@@ -2344,14 +2468,12 @@ int media_proxy_pl_init(void)
 	media_player.content_ctrl_id = (uint8_t)ret;
 
 	/* Set up the media control service */
-	/* TODO: Fix initialization - who initializes what
-	 * https://github.com/zephyrproject-rtos/zephyr/issues/42965
-	 * Temporarily only initializing if service is present
-	 */
 #ifdef CONFIG_BT_MCS
 #ifdef CONFIG_BT_MPL_OBJECTS
 	/* The test here is arguably needed as the objects cannot be accessed before bt_mcs_init is
 	 * called, but the set is to avoid the objects being accessed before properly initialized
+	 * MCS has to be registered before we add the objects, as we need the OTS that is registered
+	 * and included by MCS.
 	 */
 	if (atomic_test_and_set_bit(obj.flags, MPL_OBJ_FLAG_BUSY)) {
 		LOG_ERR("Object busy");
@@ -2371,11 +2493,12 @@ int media_proxy_pl_init(void)
 		LOG_ERR("Could not init MCS: %d", ret);
 		return ret;
 	}
-#endif  /* CONFIG_BT_MPL_OBJECTS */
-	/* TODO: If anything below fails we should unregister MCS */
+#endif /* CONFIG_BT_MPL_OBJECTS */
 #else
 	LOG_WRN("MCS not configured");
 #endif /* CONFIG_BT_MCS */
+
+	set_track_segment(media_player.group->track);
 
 #ifdef CONFIG_BT_MPL_OBJECTS
 	/* Initialize the object content buffer */
@@ -2383,35 +2506,24 @@ int media_proxy_pl_init(void)
 
 	/* Icon Object */
 	ret = add_icon_object();
-	if (ret < 0) {
-		LOG_ERR("Unable to add icon object, error %d", ret);
-		atomic_clear_bit(obj.flags, MPL_OBJ_FLAG_BUSY);
-		return ret;
-	}
+	__ASSERT(ret == 0, "Unable to add icon object, error %d", ret);
 
 	/* Add all tracks and groups to OTS */
 	ret = add_group_and_track_objects(&media_player);
-	if (ret < 0) {
-		LOG_ERR("Error adding tracks and groups to OTS, error %d", ret);
-		atomic_clear_bit(obj.flags, MPL_OBJ_FLAG_BUSY);
-		return ret;
-	}
+	__ASSERT(ret == 0, "Error adding tracks and groups to OTS, error %d", ret);
 
 	/* Initial setup of Track Segments Object */
 	/* TODO: Later, this should be done when the tracks are added */
 	/* but for no only one of the tracks has segments .*/
 	ret = add_current_track_segments_object(&media_player);
-	if (ret < 0) {
-		LOG_ERR("Error adding Track Segments Object to OTS, error %d", ret);
-		atomic_clear_bit(obj.flags, MPL_OBJ_FLAG_BUSY);
-		return ret;
-	}
+	__ASSERT(ret == 0, "Error adding Track Segments Object to OTS, error %d", ret);
 
 	atomic_clear_bit(obj.flags, MPL_OBJ_FLAG_BUSY);
 #endif /* CONFIG_BT_MPL_OBJECTS */
 
 	/* Set up the calls structure */
 	media_player.calls.get_player_name              = get_player_name;
+	media_player.calls.set_player_name              = set_player_name;
 #ifdef CONFIG_BT_MPL_OBJECTS
 	media_player.calls.get_icon_id                  = get_icon_id;
 #endif /* CONFIG_BT_MPL_OBJECTS */
@@ -2446,10 +2558,7 @@ int media_proxy_pl_init(void)
 	media_player.calls.get_content_ctrl_id          = get_content_ctrl_id;
 
 	ret = media_proxy_pl_register(&media_player.calls);
-	if (ret < 0) {
-		LOG_ERR("Unable to register player");
-		return ret;
-	}
+	__ASSERT(ret == 0, "Unable to register player");
 
 	k_work_init_delayable(&media_player.pos_work, pos_work_cb);
 

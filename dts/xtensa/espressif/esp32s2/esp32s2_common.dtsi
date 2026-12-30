@@ -39,6 +39,7 @@
 			clock-source = <ESP32_CPU_CLK_SRC_PLL>;
 			clock-frequency = <DT_FREQ_M(240)>;
 			xtal-freq = <DT_FREQ_M(40)>;
+			d-cache-line-size = <4>;
 		};
 
 		power-states {
@@ -46,7 +47,7 @@
 				compatible = "zephyr,power-state";
 				power-state-name = "standby";
 				min-residency-us = <1000>;
-				exit-latency-us = <50>;
+				exit-latency-us = <0>;
 			};
 
 			deep_sleep: deep_sleep {
@@ -128,6 +129,12 @@
 			compatible = "zephyr,memory-region", "mmio-sram";
 			reg = <0x50000000 DT_SIZE_K(8)>;
 			zephyr,memory-region = "RTC_SLOW_RAM";
+		};
+
+		instr_mem: memory@40020000 {
+			compatible = "zephyr,memory-region";
+			reg = <0x40020000 DT_SIZE_K(320)>;
+			zephyr,memory-region = "IRAM";
 		};
 
 		icache0: icache0@40080000 {
@@ -455,6 +462,16 @@
 			reg = <0x6003a000 0x1000>;
 			clocks = <&clock ESP32_AES_MODULE>;
 			status = "okay";
+		};
+
+		rmt: rmt@3f416000 {
+			compatible = "espressif,esp32-rmt";
+			#pulse-io-cells = <1>;
+			reg = <0x3f416000 0x1000>;
+			interrupts = <RMT_INTR_SOURCE IRQ_DEFAULT_PRIORITY 0>;
+			interrupt-parent = <&intc>;
+			clocks = <&clock ESP32_RMT_MODULE>;
+			status = "disabled";
 		};
 	};
 };

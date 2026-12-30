@@ -23,6 +23,7 @@ LOG_MODULE_REGISTER(LOG_MODULE_NAME);
 #include <zephyr/net/net_pkt.h>
 #include <zephyr/drivers/flash.h>
 #include <zephyr/storage/flash_map.h>
+#include <zephyr/nvmem.h>
 
 #if defined(CONFIG_NET_L2_OPENTHREAD)
 #include <zephyr/net/openthread.h>
@@ -69,10 +70,16 @@ static uint16_t rf_compute_csl_phase(uint32_t aTimeUs);
 #define stop_csl_receiver()
 #endif /* CONFIG_IEEE802154_CSL_ENDPOINT */
 
-/* Hardware parameters partition and offsets */
-#define HW_PARAMS_PARTITION_ID PARTITION_ID(hw_params_partition)
+/* Hardware parameters nvmem */
+#if DT_NODE_HAS_STATUS(DT_NODELABEL(hw_params), okay)
+#define DT_HW_PARAMS         DT_NODELABEL(hw_params)
+#define EUI64_CELL           ieee802154_eui64
+static const struct nvmem_cell eui64_cell = NVMEM_CELL_GET_BY_NAME(DT_HW_PARAMS, EUI64_CELL);
 #define MAC_ADDRESS_OFFSET     0x00
 #define MAC_ADDRESS_LEN        8
+#else
+#error "Node hw_params is disabled"
+#endif
 
 /* ACK guard window (µs) to avoid aborting RX just when waiting for ACK */
 #ifndef ACK_GUARD_US
@@ -86,9 +93,22 @@ static volatile uint32_t rx_on_when_idle = RX_ON_IDLE_STOP;
 /* keep RX open shortly after data poll when FP=1 and skip rf_abort while waiting for ACK */
 static uint64_t waiting_ack_until_us;
 
+/**
+ * @brief Current PHY hardware channel
+ *
+ * Tracks the actual channel configured in the PHY hardware.
+ * This may differ from mcxw_ctx.channel during temporary operations
+ * (energy scans, CSL RX slots).
+ *
+ * The main network channel is always stored in mcxw_ctx.channel.
+ */
+static uint8_t phy_channel = DEFAULT_CHANNEL;
+
 /* Private functions */
 static void rf_abort(void);
 static void rf_set_channel(uint8_t channel);
+static int rf_change_channel(uint8_t channel, bool temporary, bool restart_rx);
+static int rf_restore_main_channel(void);
 static void rf_set_tx_power(int8_t tx_power);
 static uint64_t rf_adjust_tstamp_from_phy(uint64_t ts);
 
@@ -136,30 +156,155 @@ WEAK void app_disallow_device_to_slepp(void)
 {
 }
 
-static const struct flash_area *open_hw_params_partition(void)
+/**
+ * @brief Low-level PHY channel configuration
+ *
+ * Directly configures the PHY hardware channel without any validation
+ * or context updates. This is a helper function that should not be
+ * called directly - use rf_change_channel() instead.
+ *
+ * @param channel Channel to set (11-26, not validated)
+ */
+static void rf_set_channel(uint8_t channel)
 {
-	const struct flash_area *fa = NULL;
-	int ret = flash_area_open(HW_PARAMS_PARTITION_ID, &fa);
+	macToPlmeMessage_t msg;
 
-	if (ret != 0) {
-		LOG_ERR("Failed to open the HW parameters flash partition: %d", ret);
-		return NULL;
-	}
+	msg.msgType = gPlmeSetReq_c;
+	msg.msgData.setReq.PibAttribute = gPhyPibCurrentChannel_c;
+	msg.msgData.setReq.PibAttributeValue = (uint64_t)channel;
 
-	return fa;
+	(void)MAC_PLME_SapHandler(&msg, ot_phy_ctx);
 }
 
-static int read_mac_from_flash(const struct flash_area *fa, uint8_t *mac_addr)
+/**
+ * @brief Helper to restart RX if rx_on_when_idle is enabled
+ *
+ * @return 0 on success, error code otherwise
+ */
+static int rf_restart_rx_if_enabled(void)
 {
-	int ret = flash_area_read(fa, MAC_ADDRESS_OFFSET, mac_addr, MAC_ADDRESS_LEN);
+	macToPlmeMessage_t msg;
+	phyStatus_t phy_status;
+
+	if (rx_on_when_idle != RX_ON_IDLE_START) {
+		return 0;  /* RX on idle not enabled, nothing to do */
+	}
+
+	msg.msgType = gPlmeSetReq_c;
+	msg.msgData.setReq.PibAttribute = gPhyPibRxOnWhenIdle;
+	msg.msgData.setReq.PibAttributeValue = (uint64_t)RX_ON_IDLE_START;
+
+	phy_status = MAC_PLME_SapHandler(&msg, ot_phy_ctx);
+	if (phy_status != gPhySuccess_c) {
+		LOG_ERR("Failed to restart RX: %d", phy_status);
+		return -EIO;
+	}
+
+	mcxw_ctx.state = RADIO_STATE_RECEIVE;
+	LOG_DBG("RX restarted");
+	return 0;
+}
+
+/**
+ * @brief Centralized channel change function
+ *
+ * This function handles ALL channel changes in the driver:
+ * - Permanent changes (network channel change)
+ * - Temporary changes (CSL RX slots, energy scan)
+ * - PHY/context synchronization
+ * - RX restart if necessary
+ *
+ * @param channel New channel (11-26)
+ * @param temporary true if temporary change (RX slot, energy scan)
+ *                  false if permanent change (network change)
+ * @param restart_rx true to restart RX after channel change
+ *
+ * @return 0 on success, error code otherwise
+ */
+static int rf_change_channel(uint8_t channel, bool temporary, bool restart_rx)
+{
+	if (channel < 11 || channel > 26) {
+		LOG_ERR("Invalid channel: %u", channel);
+		return -EINVAL;
+	}
+
+	LOG_DBG("Channel change: %u -> %u (temp=%d, restart_rx=%d, main=%u)",
+		phy_channel, channel, temporary, restart_rx, mcxw_ctx.channel);
+
+	/* Update main channel if permanent change */
+	if (!temporary) {
+		mcxw_ctx.channel = channel;
+		LOG_DBG("Main channel updated to %u", channel);
+	}
+
+	/* If PHY is already on the correct channel, just restart RX if needed */
+	if (phy_channel == channel) {
+		LOG_DBG("PHY already on channel %u", channel);
+		return restart_rx ? rf_restart_rx_if_enabled() : 0;
+	}
+
+	/* Stop current RX */
+	rf_abort();
+
+	/* Configure new channel in PHY using low-level helper */
+	rf_set_channel(channel);
+	phy_channel = channel;
+
+	LOG_DBG("PHY channel set to %u", channel);
+
+	/* Restart RX if requested */
+	return restart_rx ? rf_restart_rx_if_enabled() : 0;
+}
+
+/**
+ * @brief Restore main channel after temporary operation
+ *
+ * This function is called automatically after:
+ * - CSL RX slot on temporary channel
+ * - Energy scan
+ * - Any temporary operation that changed PHY channel
+ *
+ * @return 0 on success, error code otherwise
+ */
+static int rf_restore_main_channel(void)
+{
+	/* If PHY is on a different channel than main, restore it */
+	if (phy_channel != mcxw_ctx.channel) {
+		LOG_DBG("Restoring main channel %u (PHY was on %u)",
+			mcxw_ctx.channel, phy_channel);
+		return rf_change_channel(mcxw_ctx.channel, false,
+					 rx_on_when_idle == RX_ON_IDLE_START);
+	}
+
+	LOG_DBG("PHY already on main channel %u", mcxw_ctx.channel);
+	return 0;
+}
+
+static int read_mac_from_nvmem(const struct nvmem_cell *cell, uint8_t *mac_addr)
+{
+	int ret = nvmem_cell_read(cell, mac_addr, MAC_ADDRESS_OFFSET, MAC_ADDRESS_LEN);
 
 	if (ret != 0) {
-		LOG_ERR("Failed to read MAC from the HW parameters flash: %d", ret);
+		LOG_ERR("Failed to read MAC from the HW parameters NVMEM: %d", ret);
 		return ret;
 	}
 
 	LOG_HEXDUMP_INF(mac_addr, MAC_ADDRESS_LEN,
-			"Loaded MAC address from the HW parameters flash:");
+			"Loaded MAC address from the HW parameters NVMEM:");
+	return 0;
+}
+
+static int save_mac_to_nvmem(const struct nvmem_cell *cell, const uint8_t *mac_addr)
+{
+	int ret = nvmem_cell_write(cell, mac_addr, MAC_ADDRESS_OFFSET, MAC_ADDRESS_LEN);
+
+	if (ret != 0) {
+		LOG_ERR("Failed to write MAC address to HW parameters NVMEM: %d", ret);
+		return ret;
+	}
+
+	LOG_HEXDUMP_INF(mac_addr, MAC_ADDRESS_LEN,
+			"MAC address saved to the HW parameters NVMEM successfully:");
 	return 0;
 }
 
@@ -192,29 +337,8 @@ static void generate_new_mac_address(uint8_t *mac_addr)
 	sys_rand_get(&mac_addr[3], MAC_ADDRESS_LEN - 3);
 }
 
-static int save_mac_to_flash(const struct flash_area *fa, const uint8_t *mac_addr)
-{
-	int ret = flash_area_erase(fa, MAC_ADDRESS_OFFSET, fa->fa_size);
-
-	if (ret != 0) {
-		LOG_ERR("Failed to erase HW parameters flash area: %d", ret);
-		return ret;
-	}
-
-	ret = flash_area_write(fa, MAC_ADDRESS_OFFSET, mac_addr, MAC_ADDRESS_LEN);
-	if (ret != 0) {
-		LOG_ERR("Failed to write MAC address to HW parameters flash: %d", ret);
-		return ret;
-	}
-
-	LOG_HEXDUMP_INF(mac_addr, MAC_ADDRESS_LEN,
-			"MAC address saved to the HW parameters flash successfully:");
-	return 0;
-}
-
 void mcxw_get_eui64(uint8_t *eui64)
 {
-	const struct flash_area *fa = NULL;
 	bool force_regenerate = false;
 
 	__ASSERT_NO_MSG(eui64);
@@ -222,20 +346,14 @@ void mcxw_get_eui64(uint8_t *eui64)
 	/* Initialize g_eui64 to ensure clean state */
 	memset(g_eui64, 0, MAC_ADDRESS_LEN);
 
-	/* Open HW parameters flash partition */
-	fa = open_hw_params_partition();
-	if (fa == NULL) {
+	/* Try to read MAC address from NVMEM */
+	if (read_mac_from_nvmem(&eui64_cell, g_eui64) != 0) {
 		force_regenerate = true;
 	} else {
-		/* Try to read MAC address from flash */
-		if (read_mac_from_flash(fa, g_eui64) != 0) {
+		/* Check if loaded MAC is valid */
+		if (!is_mac_address_valid(g_eui64)) {
+			LOG_INF("Invalid MAC address detected, will regenerate");
 			force_regenerate = true;
-		} else {
-			/* Check if loaded MAC is valid */
-			if (!is_mac_address_valid(g_eui64)) {
-				LOG_INF("Invalid MAC address detected, will regenerate");
-				force_regenerate = true;
-			}
 		}
 	}
 
@@ -244,15 +362,8 @@ void mcxw_get_eui64(uint8_t *eui64)
 		LOG_INF("Generating new MAC address");
 		generate_new_mac_address(g_eui64);
 
-		/* Save to flash if possible */
-		if (fa != NULL) {
-			save_mac_to_flash(fa, g_eui64);
-		}
-	}
-
-	/* Close partition and provide the address */
-	if (fa != NULL) {
-		flash_area_close(fa);
+		/* Save to NVMEM if possible */
+		save_mac_to_nvmem(&eui64_cell, g_eui64);
 	}
 
 	/* Always provide a valid address */
@@ -278,7 +389,7 @@ static int mcxw_set_pan_id(const struct device *dev, uint16_t aPanId)
 
 static int mcxw_set_extended_address(const struct device *dev, const uint8_t *ieee_addr)
 {
-	struct mcxw_context *mcxw_radio = dev->data;
+	ARG_UNUSED(dev);
 
 	macToPlmeMessage_t msg;
 
@@ -286,7 +397,14 @@ static int mcxw_set_extended_address(const struct device *dev, const uint8_t *ie
 	msg.msgData.setReq.PibAttribute = gPhyPibLongAddress_c;
 	msg.msgData.setReq.PibAttributeValue = *(uint64_t *)ieee_addr;
 
-	memcpy(mcxw_radio->mac, ieee_addr, 8);
+	/*
+	 * Do NOT update mcxw_radio->mac here.  That buffer holds the
+	 * factory-assigned IEEE EUI-64 (read at boot) and is referenced
+	 * by the net_if link address.  Overwriting it would cause
+	 * otPlatRadioGetIeeeEui64() to return the operational extended
+	 * address instead of the factory EUI-64, breaking the Joiner ID
+	 * derivation during Thread commissioning.
+	 */
 
 	(void)MAC_PLME_SapHandler(&msg, ot_phy_ctx);
 
@@ -339,8 +457,8 @@ void mcxw_radio_receive(void)
 
 	mcxw_ctx.state = RADIO_STATE_RECEIVE;
 
-	rf_abort();
-	rf_set_channel(mcxw_ctx.channel);
+	/* Ensure PHY is on correct channel */
+	rf_change_channel(mcxw_ctx.channel, false, false);
 
 	/*
 	 * RX-on-idle management. CSL receiver is managed separately:
@@ -468,11 +586,24 @@ static int mcxw_src_clear_entry(bool extended, uint8_t *address)
 static int handle_ack(struct mcxw_context *mcxw_radio)
 {
 	uint8_t len;
+	uint8_t alloc_len;
 	struct net_pkt *pkt;
 	int err = 0;
 
 	len = mcxw_radio->rx_ack_frame.length;
-	pkt = net_pkt_rx_alloc_with_buffer(mcxw_radio->iface, len, NET_AF_UNSPEC, 0, K_NO_WAIT);
+
+	/* NBU firmware strips FCS on Imm-ACKs after hardware verification,
+	 * but Enh-ACKs are delivered with FCS included.
+	 * OpenThread expects the PSDU to always include FCS.
+	 * Append 2 dummy FCS bytes for Imm-ACKs only.
+	 */
+	alloc_len = len;
+	if (len > 0 && len < IEEE802154_IMM_ACK_LENGTH) {
+		alloc_len = len + IEEE802154_FCS_LENGTH;
+	}
+
+	pkt = net_pkt_rx_alloc_with_buffer(mcxw_radio->iface, alloc_len,
+					   NET_AF_UNSPEC, 0, K_NO_WAIT);
 	if (!pkt) {
 		LOG_ERR("No free packet available.");
 		err = -ENOMEM;
@@ -483,6 +614,16 @@ static int handle_ack(struct mcxw_context *mcxw_radio)
 		LOG_ERR("Failed to write to a packet.");
 		err = -ENOMEM;
 		goto free_ack;
+	}
+
+	if (len > 0 && len < IEEE802154_IMM_ACK_LENGTH) {
+		static const uint8_t dummy_fcs[IEEE802154_FCS_LENGTH] = {0};
+
+		if (net_pkt_write(pkt, dummy_fcs, IEEE802154_FCS_LENGTH) < 0) {
+			LOG_ERR("Failed to append dummy FCS.");
+			err = -ENOMEM;
+			goto free_ack;
+		}
 	}
 
 	net_pkt_set_ieee802154_lqi(pkt, mcxw_radio->rx_ack_frame.lqi);
@@ -541,7 +682,21 @@ static int mcxw_tx(const struct device *dev, enum ieee802154_tx_mode mode, struc
 	mcxw_radio->tx_frame.sec_processed = net_pkt_ieee802154_frame_secured(pkt);
 	mcxw_radio->tx_frame.hdr_updated = net_pkt_ieee802154_mac_hdr_rdy(pkt);
 
-	rf_set_channel(mcxw_radio->channel);
+	/* Ensure PHY is on correct channel before TX.
+	 * For timed transmissions, use the per-packet txchannel set by the upper
+	 * layer (e.g. OpenThread for CSL transmissions). The txchannel field is
+	 * only valid for TXTIME modes (it shares storage with lqi/rssi for RX).
+	 * For all other TX modes, use the current network channel.
+	 */
+#if defined(CONFIG_IEEE802154_SELECTIVE_TXCHANNEL) && defined(CONFIG_NET_PKT_TXTIME)
+	if (mode == IEEE802154_TX_MODE_TXTIME || mode == IEEE802154_TX_MODE_TXTIME_CCA) {
+		rf_change_channel(net_pkt_ieee802154_txchannel(pkt), false, false);
+	} else {
+		rf_change_channel(mcxw_radio->channel, false, false);
+	}
+#else
+	rf_change_channel(mcxw_radio->channel, false, false);
+#endif
 
 	msg->msgType = gPdDataReq_c;
 	msg->msgData.dataReq.psduLength = mcxw_radio->tx_frame.length;
@@ -663,6 +818,21 @@ static int mcxw_tx(const struct device *dev, enum ieee802154_tx_mode mode, struc
 	}
 
 	k_sem_take(&mcxw_radio->tx_wait, K_FOREVER);
+
+	/* Propagate the security flags back to the net_pkt so that the
+	 * OT platform layer (radio.c) can report the correct values to
+	 * OpenThread via otPlatRadioTxDone(). This mirrors what the
+	 * Nordic driver does in its TX Done path (ieee802154_nrf5.c).
+	 *
+	 * Without this, the net_pkt retains the pre-TX flag values and
+	 * OT never learns that the NBU has encrypted the frame and
+	 * updated the header (Frame Counter). On MAC-layer retries OT
+	 * then re-submits the frame with the original (stale) flags,
+	 * and the driver skips gPhyUpdHDr — the NBU reuses the old
+	 * Frame Counter, causing the receiver to reject the frame.
+	 */
+	net_pkt_set_ieee802154_frame_secured(pkt, mcxw_radio->tx_frame.sec_processed);
+	net_pkt_set_ieee802154_mac_hdr_rdy(pkt, mcxw_radio->tx_frame.hdr_updated);
 
 	switch (mcxw_radio->tx_status) {
 	case 0:
@@ -802,7 +972,8 @@ static int mcxw_energy_scan(const struct device *dev, uint16_t duration,
 
 	rf_abort();
 
-	rf_set_channel(mcxw_radio->channel);
+	/* Use centralized channel function */
+	rf_change_channel(mcxw_radio->channel, false, false);
 
 	mcxw_radio->energy_scan_done = done_cb;
 
@@ -930,11 +1101,11 @@ static void mcxw_receive_at(uint8_t channel, uint32_t start, uint32_t duration)
 		set_csl_sample_time();
 	}
 
-	/* Use the channel provided by OT to avoid listening on the wrong channel */
+	/* Use centralized function for temporary channel change */
 	if (channel != mcxw_ctx.channel) {
-		LOG_DBG("RX_SLOT: switching channel %u -> %u", mcxw_ctx.channel, channel);
-		rf_set_channel(channel);
-		mcxw_ctx.channel = channel;
+		LOG_DBG("RX_SLOT: temporary channel %u (main=%u)",
+			channel, mcxw_ctx.channel);
+		rf_change_channel(channel, true, false);
 	}
 
 	start = rf_adjust_tstamp_from_app(start);
@@ -1086,17 +1257,6 @@ static void rf_abort(void)
 	(void)MAC_PLME_SapHandler(&msg, ot_phy_ctx);
 }
 
-static void rf_set_channel(uint8_t channel)
-{
-	macToPlmeMessage_t msg;
-
-	msg.msgType = gPlmeSetReq_c;
-	msg.msgData.setReq.PibAttribute = gPhyPibCurrentChannel_c;
-	msg.msgData.setReq.PibAttributeValue = (uint64_t)channel;
-
-	(void)MAC_PLME_SapHandler(&msg, ot_phy_ctx);
-}
-
 static int mcxw_cca(const struct device *dev)
 {
 	macToPlmeMessage_t msg;
@@ -1120,19 +1280,34 @@ static int mcxw_cca(const struct device *dev)
 static int mcxw_set_channel(const struct device *dev, uint16_t channel)
 {
 	struct mcxw_context *mcxw_radio = dev->data;
+	int ret = 0;
 
-	LOG_DBG("%u", channel);
+	LOG_DBG("Set channel: %u -> %u", mcxw_radio->channel, channel);
 
-	if (channel != mcxw_radio->channel) {
-
-		if (channel < 11 || channel > 26) {
-			return channel < 11 ? -ENOTSUP : -EINVAL;
-		}
-
-		mcxw_radio->channel = channel;
+	if (channel == mcxw_radio->channel) {
+		return 0;
 	}
 
-	return 0;
+	if (channel < 11 || channel > 26) {
+		return channel < 11 ? -ENOTSUP : -EINVAL;
+	}
+
+	/* Use centralized function */
+	/* Permanent change, restart RX if radio is active */
+	bool restart_rx = (mcxw_radio->state == RADIO_STATE_RECEIVE);
+
+	ret = rf_change_channel(channel, false, restart_rx);
+
+	if (ret == 0 && !restart_rx && mcxw_ctx.csl_period == 0U) {
+		macToPlmeMessage_t msg;
+
+		msg.msgType = gPlmeSetReq_c;
+		msg.msgData.setReq.PibAttribute = gPhyPibRxOnWhenIdle;
+		msg.msgData.setReq.PibAttributeValue = (uint64_t)rx_on_when_idle;
+		(void)MAC_PLME_SapHandler(&msg, ot_phy_ctx);
+	}
+
+	return ret;
 }
 
 static net_time_t mcxw_get_time_ns(const struct device *dev)
@@ -1244,13 +1419,24 @@ phyStatus_t pd_mac_sap_handler(void *msg, instanceId_t instance)
 		set_rx_state();
 
 		mcxw_ctx.rx_ack_frame.channel = mcxw_ctx.channel;
-		mcxw_ctx.rx_ack_frame.length = data_msg->msgData.dataCnf.ackLength;
 		mcxw_ctx.rx_ack_frame.lqi = data_msg->msgData.dataCnf.ppduLinkQuality;
 		mcxw_ctx.rx_ack_frame.rssi = data_msg->msgData.dataCnf.ppduRssi;
 		mcxw_ctx.rx_ack_frame.timestamp =
 			rf_adjust_tstamp_from_phy(data_msg->msgData.dataCnf.timeStamp);
-		memcpy(mcxw_ctx.rx_ack_frame.psdu, data_msg->msgData.dataCnf.ackData,
-		       mcxw_ctx.rx_ack_frame.length);
+
+		/* ackLength is supplied by the NBU radio firmware and indexes a
+		 * fixed rx_ack_data[IEEE802154_MAX_PHY_PACKET_SIZE] buffer, so
+		 * drop an ACK that does not fit rather than copying past its
+		 * end. A zero length tells mcxw_tx() that no ACK was received.
+		 */
+		if (data_msg->msgData.dataCnf.ackLength > IEEE802154_MAX_PHY_PACKET_SIZE) {
+			LOG_ERR("Invalid ACK length %u", data_msg->msgData.dataCnf.ackLength);
+			mcxw_ctx.rx_ack_frame.length = 0;
+		} else {
+			mcxw_ctx.rx_ack_frame.length = data_msg->msgData.dataCnf.ackLength;
+			memcpy(mcxw_ctx.rx_ack_frame.psdu, data_msg->msgData.dataCnf.ackData,
+			       mcxw_ctx.rx_ack_frame.length);
+		}
 
 		waiting_ack_until_us = 0;
 		k_sem_give(&mcxw_ctx.tx_wait);
@@ -1302,6 +1488,12 @@ phyStatus_t pd_mac_sap_handler(void *msg, instanceId_t instance)
 		k_free(msg);
 	}
 
+	/* Restore main channel after a CSL RX slot on a temporary channel.
+	 * Channel restore is needed for both successful (gPdDataInd_c) and
+	 * failed (gPlmeTimeoutInd_c) CSL receptions.
+	 */
+	rf_restore_main_channel();
+
 	/* Always stop, the CSL restarts as needed */
 	stop_csl_receiver();
 
@@ -1339,6 +1531,17 @@ phyStatus_t plme_mac_sap_handler(void *msg, instanceId_t instance)
 			mcxw_ctx.energy_scan_done = NULL;
 			callback(net_if_get_device(mcxw_ctx.iface), mcxw_ctx.max_ed);
 		}
+		/*
+		 * rf_abort() was called before the energy scan which set gPhyPibRxOnWhenIdle=0
+		 * in the PHY hardware. Since the scan may span multiple channels (each call to
+		 * mcxw_energy_scan() permanently updates mcxw_ctx.channel via rf_change_channel),
+		 * restore the main network channel and re-enable PHY RX here.
+		 * Without this, the PHY stays deaf after the scan: subsequent TX (e.g. a CoAP
+		 * energy report) completes but the PHY never re-enters RX, causing the DUT to
+		 * stop sending MAC-level ACKs and retransmit indefinitely.
+		 */
+		rf_restore_main_channel();
+		rf_restart_rx_if_enabled();
 		break;
 	case gPlmeTimeoutInd_c:
 		if (RADIO_STATE_TRANSMIT == mcxw_ctx.state) {
@@ -1362,6 +1565,9 @@ phyStatus_t plme_mac_sap_handler(void *msg, instanceId_t instance)
 			 * state
 			 */
 			mcxw_ctx.state = RADIO_STATE_SLEEP;
+
+			/* Restore main channel if on temporary channel */
+			rf_restore_main_channel();
 		}
 		break;
 	case gPlmeAbortInd_c:
@@ -1516,9 +1722,12 @@ static enum ieee802154_hw_caps mcxw_get_capabilities(const struct device *dev)
 
 	caps = IEEE802154_HW_FCS | IEEE802154_HW_PROMISC | IEEE802154_HW_FILTER |
 	       IEEE802154_HW_TX_RX_ACK | IEEE802154_HW_RX_TX_ACK | IEEE802154_HW_ENERGY_SCAN |
-	       IEEE802154_HW_TXTIME | IEEE802154_HW_RXTIME | IEEE802154_HW_SLEEP_TO_TX |
-	       IEEE802154_RX_ON_WHEN_IDLE | IEEE802154_HW_TX_SEC |
-	       IEEE802154_HW_SELECTIVE_TXCHANNEL;
+	       IEEE802154_HW_TXTIME | IEEE802154_HW_RXTIME |
+	       IEEE802154_RX_ON_WHEN_IDLE | IEEE802154_HW_TX_SEC
+#if defined(CONFIG_IEEE802154_SELECTIVE_TXCHANNEL)
+	       | IEEE802154_HW_SELECTIVE_TXCHANNEL
+#endif
+	       ;
 	return caps;
 }
 
@@ -1552,7 +1761,12 @@ static int mcxw_init(const struct device *dev)
 	mcxw_radio->energy_scan_done = NULL;
 
 	mcxw_radio->channel = DEFAULT_CHANNEL;
-	rf_set_channel(mcxw_radio->channel);
+
+	/* Initialize PHY channel tracking */
+	phy_channel = DEFAULT_CHANNEL;
+
+	/* Configure PHY to default channel using low-level helper */
+	rf_set_channel(DEFAULT_CHANNEL);
 
 	mcxw_radio->tx_frame.length = 0;
 	/* Make the psdu point to the space after macToPdDataMessage_t in the data buffer */

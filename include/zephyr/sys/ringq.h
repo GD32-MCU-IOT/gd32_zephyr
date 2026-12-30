@@ -4,6 +4,12 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+/**
+ * @file
+ * @brief Header-file for fixed size circular queue
+ * @ingroup sys_ringq_apis
+ */
+
 #ifndef ZEPHYR_INCLUDE_SYS_RINGQ_H_
 #define ZEPHYR_INCLUDE_SYS_RINGQ_H_
 
@@ -14,15 +20,14 @@ extern "C" {
 #endif
 
 /**
- * @file
- * @brief Fixed size circular queue
+ * @defgroup sys_ringq_apis Ring queue
  * @ingroup datastructure_apis
- * @defgroup sys_ringq_apis sys_ringq API
+ * @brief Fixed size circular queue
  * @{
  */
 
 /**
- * @brief A structure to represent a ringq queue
+ * @brief An opaque structure representing a ringq queue
  */
 struct sys_ringq {
 	/** @cond INTERNAL_HIDDEN */
@@ -35,8 +40,8 @@ struct sys_ringq {
 
 #define SYS_RINGQ_INIT(buf, item_sz, item_capacity)			\
 {									\
-	.rb = RING_BUF_INIT(buf, item_sz * item_capacity),		\
-	.item_size = item_sz,						\
+	.rb = RING_BUF_INIT((buf), (item_sz) * (item_capacity)),	\
+	.item_size = (item_sz),						\
 }
 
 /** @endcond */
@@ -51,8 +56,9 @@ struct sys_ringq {
  * @param item_capacity capacity (in number of elements).
  */
 #define SYS_RINGQ_DEFINE(name, item_size, item_capacity)					\
-	static uint8_t __noinit CONCAT(_ringq_data_, name)[item_size * item_capacity];		\
-	struct sys_ringq name = SYS_RINGQ_INIT(CONCAT(_ringq_data_, name), item_size, item_capacity)
+	static uint8_t __noinit CONCAT(_ringq_data_, name)[(item_size) * (item_capacity)];	\
+	struct sys_ringq name = SYS_RINGQ_INIT(CONCAT(_ringq_data_, name), (item_size),		\
+					       (item_capacity))
 
 /**
  * @brief Initialize a ringq queue.

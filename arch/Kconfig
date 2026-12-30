@@ -24,7 +24,10 @@ config ARC
 	imply XIP
 	select ARCH_HAS_THREAD_LOCAL_STORAGE
 	select ARCH_SUPPORTS_ROM_START
+	select ARCH_SUPPORTS_ROM_OFFSET
 	select ARCH_HAS_DIRECTED_IPIS
+	select ARCH_HAS_DIRECT_INTERRUPTS
+	select ARCH_HAS_IRQ_OFFLOAD_NESTED if SMP
 	help
 	  ARC architecture
 
@@ -39,6 +42,12 @@ config ARM
 	select GEN_PRIV_STACKS
 	select ARCH_HAS_THREAD_LOCAL_STORAGE if CPU_AARCH32_CORTEX_R || CPU_CORTEX_M || CPU_AARCH32_CORTEX_A
 	select BARRIER_OPERATIONS_ARCH
+	select ARCH_HAS_IRQ_OFFLOAD_NESTED if CPU_AARCH32_CORTEX_A || CPU_AARCH32_CORTEX_R
+	select ARCH_HAS_SEMIHOST
+	select ARCH_HAS_ISR_TABLES_LOCAL_DECLARATION
+	select ARCH_SUPPORTS_ROM_OFFSET
+	select ARCH_HAS_CPU_IDLE_HOOKS if CPU_CORTEX_M
+	select ARCH_HAS_DIRECT_INTERRUPTS
 	help
 	  ARM architecture
 
@@ -46,18 +55,27 @@ config ARM64
 	bool
 	select ARCH_IS_SET
 	select 64BIT
+	select ARCH_HAS_FWARGS_HANDLER_HOOK
 	select ARCH_SUPPORTS_COREDUMP
 	select HAS_ARM_SMCCC
 	select ARCH_HAS_THREAD_LOCAL_STORAGE
 	select USE_SWITCH
 	select USE_SWITCH_SUPPORTED
 	select BARRIER_OPERATIONS_ARCH
+	select ARCH_HAS_BIT_REV
 	select ARCH_HAS_DIRECTED_IPIS
 	select ARCH_HAS_DEMAND_PAGING
 	select ARCH_HAS_DEMAND_MAPPING
 	select ARCH_SUPPORTS_EVICTION_TRACKING
 	select EVICTION_TRACKING if DEMAND_PAGING
 	select MEM_DOMAIN_HAS_THREAD_LIST if ARM_MPU && USERSPACE
+	select ARCH_HAS_IRQ_OFFLOAD_NESTED
+	select ARCH_HAS_SEMIHOST
+	select ARCH_HAS_ISR_TABLES_LOCAL_DECLARATION
+	select ARCH_SUPPORTS_ROM_OFFSET
+	select ARCH_HAS_CPU_IDLE_HOOKS
+	# Backed by the GIC distributor ICPENDR/ISPENDR registers.
+	select ARCH_HAS_IRQ_PENDING_OPS if !ARM_CUSTOM_INTERRUPT_CONTROLLER
 	help
 	  ARM64 (AArch64) architecture
 
@@ -76,6 +94,7 @@ config OPENRISC
 	select USE_SWITCH
 	select USE_SWITCH_SUPPORTED
 	select ARCH_HAS_THREAD_LOCAL_STORAGE
+	select ARCH_HAS_CODE_DATA_RELOCATION
 	help
 	  OpenRISC architecture
 
@@ -107,19 +126,28 @@ config X86
 	select ARCH_HAS_THREAD_LOCAL_STORAGE
 	select ARCH_HAS_DEMAND_PAGING if !X86_64
 	select ARCH_HAS_DEMAND_MAPPING if ARCH_HAS_DEMAND_PAGING
+	select ARCH_SUPPORTS_EVICTION_TRACKING if ARCH_HAS_DEMAND_PAGING && !X86_KPTI
+	select EVICTION_TRACKING if DEMAND_PAGING && !X86_KPTI
 	select NEED_LIBC_MEM_PARTITION if USERSPACE && TIMING_FUNCTIONS \
 					  && !BOARD_HAS_TIMING_FUNCTIONS \
 					  && !SOC_HAS_TIMING_FUNCTIONS
 	select ARCH_HAS_STACK_CANARIES_TLS
 	select ARCH_SUPPORTS_MEM_MAPPED_STACKS if X86_MMU && !DEMAND_PAGING
 	select ARCH_HAS_THREAD_PRIV_STACK_SPACE_GET if USERSPACE
+	select ARCH_HAS_IRQ_OFFLOAD_NESTED
+	select ARCH_SUPPORTS_ROM_OFFSET
+	# Only the 32-bit (ia32) interrupt stub emits the ISR entry hook that
+	# closes the idle window; intel64 does not have one yet.
+	select ARCH_HAS_CPU_IDLE_HOOKS if !X86_64
+	# Only the 32-bit (ia32) variant implements the direct interrupt hooks.
+	select ARCH_HAS_DIRECT_INTERRUPTS if !X86_64
 	help
 	  x86 architecture
 
 config RISCV
 	bool
 	select ARCH_IS_SET
-	select ATOMIC_OPERATIONS_C if !RISCV_ISA_EXT_A
+	select ATOMIC_OPERATIONS_C if (!RISCV_ISA_EXT_A && !ATOMIC_OPERATIONS_ARCH)
 	select ATOMIC_OPERATIONS_BUILTIN if RISCV_ISA_EXT_A
 	select ARCH_SUPPORTS_COREDUMP
 	select ARCH_SUPPORTS_COREDUMP_PRIV_STACKS
@@ -136,7 +164,15 @@ config RISCV
 	select ARCH_HAS_DIRECTED_IPIS
 	select BARRIER_OPERATIONS_BUILTIN if RISCV_ISA_BASE_FENCE
 	select ARCH_HAS_THREAD_PRIV_STACK_SPACE_GET if USERSPACE
+	select ARCH_HAS_STACK_CANARIES_TLS
+	select STACK_CANARIES_TLS_PREPEND if STACK_CANARIES_TLS
+	select ARCH_HAS_IRQ_OFFLOAD_NESTED
+	select ARCH_HAS_SEMIHOST
+	select ARCH_HAS_ISR_TABLES_LOCAL_DECLARATION
+	select ARCH_SUPPORTS_ROM_OFFSET
 	depends on DT_HAS_RISCV_ENABLED
+	select ARCH_HAS_CPU_IDLE_HOOKS
+	select ARCH_HAS_DIRECT_INTERRUPTS
 	help
 	  RISCV architecture
 
@@ -148,14 +184,31 @@ config XTENSA
 	select ARCH_HAS_CODE_DATA_RELOCATION
 	select ARCH_HAS_TIMING_FUNCTIONS
 	select ARCH_MEM_DOMAIN_DATA if USERSPACE
-	select ARCH_HAS_DIRECTED_IPIS
 	select THREAD_STACK_INFO
 	select ARCH_HAS_THREAD_PRIV_STACK_SPACE_GET if USERSPACE
 	select ARCH_SUPPORTS_COREDUMP_STACK_PTR if !SMP
 	select ARCH_HAS_USERSPACE if XTENSA_MMU || XTENSA_MPU
 	imply ARCH_HAS_RESERVED_PAGE_FRAMES if XTENSA_MMU
+	select ARCH_HAS_IRQ_OFFLOAD_NESTED
+	select ARCH_HAS_SEMIHOST
+	select ARCH_HAS_CPU_IDLE_HOOKS
 	help
 	  Xtensa architecture
+
+config TRICORE
+	bool
+	select ARCH_IS_SET
+	select USE_SWITCH
+	select USE_SWITCH_SUPPORTED
+	select ATOMIC_OPERATIONS_BUILTIN if "$(ZEPHYR_TOOLCHAIN_VARIANT)" = "llvm"
+	select ATOMIC_OPERATIONS_C if "$(ZEPHYR_TOOLCHAIN_VARIANT)" != "llvm"
+	select ARCH_HAS_CODE_DATA_RELOCATION
+	select ARCH_SUPPORTS_ROM_START
+	select ARCH_HAS_THREAD_ABORT
+	select BARRIER_OPERATIONS_BUILTIN if "$(ZEPHYR_TOOLCHAIN_VARIANT)" = "llvm"
+	imply XIP
+	help
+	  TriCore architecture
 
 config ARCH_POSIX
 	bool
@@ -170,8 +223,22 @@ config ARCH_POSIX
 	select BARRIER_OPERATIONS_BUILTIN
 	# POSIX arch based targets get their memory cleared on entry by the host OS
 	select SKIP_BSS_CLEAR
+	# The direct interrupt hooks are provided by the board's board_irq.h
+	# (boards/native/common/irq/board_irq.h for the in-tree boards).
+	select ARCH_HAS_DIRECT_INTERRUPTS
 	help
 	  POSIX (native) architecture
+
+config HEXAGON
+	bool
+	select ARCH_IS_SET
+	select ATOMIC_OPERATIONS_BUILTIN
+	select ARCH_HAS_CUSTOM_BUSY_WAIT
+	select ARCH_HAS_THREAD_LOCAL_STORAGE
+	select USE_SWITCH
+	select USE_SWITCH_SUPPORTED
+	help
+	  Qualcomm Hexagon DSP architecture
 
 config RX
 	bool
@@ -224,36 +291,58 @@ config 64BIT
 	  soc/**/Kconfig, or boards/**/Kconfig and the user should generally
 	  avoid modifying it.
 
+config SRAM_DEPRECATED_KCONFIG_SET
+	bool
+	default y if SRAM_SIZE != $(dt_chosen_reg_size_int,$(DT_CHOSEN_Z_SRAM),0,K)
+	default y if SRAM_BASE_ADDRESS != $(dt_chosen_reg_addr_hex,$(DT_CHOSEN_Z_SRAM))
+	default n
+	select DEPRECATED
+	help
+	  Indicates that either `CONFIG_SRAM_SIZE` or `CONFIG_SRAM_BASE_ADDRESS` have been
+	  manually set, these Kconfigs are now deprecated and should be replaced by referencing
+	  the devicetree `zephyr,sram` chosen node instead.
+
 # Workaround for not being able to have commas in macro arguments
 DT_CHOSEN_Z_SRAM := zephyr,sram
 
 config SRAM_SIZE
-	int "SRAM Size in kB"
+	int "SRAM Size in kB [DEPRECATED]"
 	default $(dt_chosen_reg_size_int,$(DT_CHOSEN_Z_SRAM),0,K)
 	help
 	  The SRAM size in kB. The default value comes from /chosen/zephyr,sram in
 	  devicetree. The user should generally avoid changing it via menuconfig or
-	  in configuration files.
+	  in configuration files. This option is now deprecated and must be replaced by referencing
+	  the devicetree `zephyr,sram` chosen node instead.
 
 config SRAM_BASE_ADDRESS
-	hex "SRAM Base Address"
+	hex "SRAM Base Address [DEPRECATED]"
 	default $(dt_chosen_reg_addr_hex,$(DT_CHOSEN_Z_SRAM))
 	help
 	  The SRAM base address. The default value comes from
 	  /chosen/zephyr,sram in devicetree. The user should generally avoid
-	  changing it via menuconfig or in configuration files.
+	  changing it via menuconfig or in configuration files. This option is now deprecated and
+	  must be replaced by referencing the devicetree `zephyr,sram` chosen node instead.
 
 config XIP
 	bool "Execute in place"
 	help
-	  This option allows zephyr to operate with its text and read-only
-	  sections residing in ROM (or similar read-only memory). Not all boards
-	  support this option so it must be used with care; you must also
-	  supply a linker command file when building your image. Enabling this
-	  option increases both the code and data footprint of the image.
+	  Execute application code directly from non-volatile storage
+	  (e.g. Flash/MRAM) without copying it to RAM first. Not all targets
+	  support this option, so it must be used with care.
+
+	  When enabled, the linker aligns Load Memory Addresses (LMA) with Virtual
+	  Memory Addresses (VMA) for code (.text) and read-only data (.rodata)
+	  sections, so they are fetched directly from their storage location.
+	  Mutable initialized data (.data) is still copied to RAM during
+	  early boot sequence. This reduces RAM usage at the cost of slower
+	  execution compared to running from RAM.
+
+	  Applications that are relocated to RAM before being run (such as
+	  those built for RAM-loading bootloader modes) should have this
+	  option disabled.
 
 
-if ARC || ARM || ARM64 || X86 || RISCV || RX || OPENRISC || ARCH_POSIX
+if ARC || ARM || ARM64 || X86 || RISCV || RX || OPENRISC || ARCH_POSIX || HEXAGON || TRICORE
 
 # Workaround for not being able to have commas in macro arguments
 DT_CHOSEN_Z_FLASH := zephyr,flash
@@ -276,7 +365,7 @@ config FLASH_BASE_ADDRESS
 	  normally set by the board's defconfig file and the user should generally
 	  avoid modifying it via the menu configuration.
 
-endif # ARM || ARM64 || ARC || X86 || RISCV || RX || OPENRISC || ARCH_POSIX
+endif # ARM || ARM64 || ARC || X86 || RISCV || RX || OPENRISC || ARCH_POSIX || HEXAGON || TRICORE
 
 if ARCH_HAS_TRUSTED_EXECUTION
 
@@ -365,6 +454,7 @@ config KOBJECT_TEXT_AREA
 	default 1024 if UBSAN
 	default 512 if COVERAGE_GCOV
 	default 512 if NO_OPTIMIZATIONS
+	default 512 if STACK_CANARIES_ALL
 	default 512 if STACK_CANARIES && RISCV
 	default 256
 	depends on USERSPACE
@@ -420,6 +510,9 @@ config NO_UNUSED_STACK_INSPECTION
 
 config MAX_THREAD_BYTES
 	int "Bytes to use when tracking object thread permissions"
+	default 5 if MP_MAX_NUM_CPUS > 4
+	default 4 if MP_MAX_NUM_CPUS > 2
+	default 3 if MP_MAX_NUM_CPUS > 1
 	default 2
 	depends on USERSPACE
 	help
@@ -427,6 +520,10 @@ config MAX_THREAD_BYTES
 	  thread permissions for that object. This controls the size of the
 	  bitfield (in bytes) and imposes a limit on how many threads can
 	  be created in the system.
+
+	  The default scales with the number of CPUs, since the kernel
+	  creates one idle thread per CPU. An application that declares many
+	  threads of its own still has to raise it further.
 
 config DYNAMIC_OBJECTS
 	bool "Allow kernel objects to be allocated at runtime"
@@ -497,7 +594,7 @@ config ISR_TABLES_LOCAL_DECLARATION_SUPPORTED
 	# Userspace is currently not supported
 	depends on !USERSPACE
 	# List of currently supported architectures
-	depends on ARM || ARM64 || RISCV
+	depends on ARCH_HAS_ISR_TABLES_LOCAL_DECLARATION
 	# List of currently supported toolchains
 	depends on "$(ZEPHYR_TOOLCHAIN_VARIANT)" = "zephyr" || "$(ZEPHYR_TOOLCHAIN_VARIANT)" = "gnuarmemb" || "$(ZEPHYR_TOOLCHAIN_VARIANT)" = "llvm" || TOOLCHAIN_SUPPORTS_ISR_TABLES_LOCAL_DECLARATION
 
@@ -516,14 +613,19 @@ config ISR_TABLES_LOCAL_DECLARATION
 
 config DYNAMIC_INTERRUPTS
 	bool "Installation of IRQs at runtime"
+	depends on !GEN_SW_ISR_TABLE_SWITCH
 	select SRAM_SW_ISR_TABLE
 	help
 	  Enable installation of interrupts at runtime, which will move some
 	  interrupt-related data structures to RAM instead of ROM, and
 	  on some architectures increase code size.
 
+	  This requires a software ISR table that can be written to, so it is
+	  unavailable with CONFIG_GEN_SW_ISR_TABLE_SWITCH, where the table is
+	  a generated switch statement instead of an array.
+
 config SHARED_INTERRUPTS
-	bool "Set this to enable support for shared interrupts"
+	bool "Set this to enable support for shared interrupts [EXPERIMENTAL]"
 	depends on GEN_SW_ISR_TABLE
 	select EXPERIMENTAL
 	help
@@ -679,7 +781,7 @@ config SRAM_SW_ISR_TABLE
 config IRQ_OFFLOAD_NESTED
 	bool "irq_offload() supports nested IRQs"
 	depends on IRQ_OFFLOAD
-	default y if ARM64 || X86 || RISCV || XTENSA
+	default y if ARCH_HAS_IRQ_OFFLOAD_NESTED
 	help
 	  When set by the platform layers, indicates that
 	  irq_offload() may legally be called in interrupt context to
@@ -763,6 +865,15 @@ config ARCH_MEM_DOMAIN_SUPPORTS_DEINIT
 	  This hidden option is selected by the target architecture if
 	  the architecture supports de-initializing a memory domain.
 
+config ARCH_HAS_BIT_REV
+	bool
+	help
+	  This hidden option is selected by the target architecture if
+	  the architecture provides arch_sys_bit_rev8(), arch_sys_bit_rev16()
+	  and arch_sys_bit_rev32() implementations, which are used by the
+	  sys_bit_rev*() helpers when the toolchain does not offer a
+	  __builtin_bitreverse*() equivalent.
+
 config ARCH_HAS_SINGLE_THREAD_SUPPORT
 	bool
 
@@ -793,11 +904,95 @@ config ARCH_HAS_VECTOR_TABLE_RELOCATION
 config ARCH_HAS_NESTED_EXCEPTION_DETECTION
 	bool
 
+config ARCH_HAS_IRQ_OFFLOAD_NESTED
+	bool
+	help
+	  This option is selected by architectures whose irq_offload()
+	  implementation may legally be called in interrupt context to cause a
+	  synchronous nested interrupt on the current CPU. It gates the default
+	  value of CONFIG_IRQ_OFFLOAD_NESTED.
+
+config ARCH_HAS_IRQ_PENDING_OPS
+	bool
+	help
+	  Selected by architectures whose interrupt controller can set, clear
+	  and query the latched pending state of an individual interrupt
+	  line, providing arch_irq_set_pending(), arch_irq_clear_pending()
+	  and arch_irq_is_pending() and therefore the k_irq_*_pending() API.
+
+config ARCH_HAS_IRQ_GET_ACTIVE
+	bool
+	help
+	  Selected by architectures that can report the interrupt line being
+	  serviced on the local CPU through arch_irq_get_active() and
+	  therefore k_irq_get_active(). Some interrupt controllers expose
+	  this in a register; others record it in the interrupt dispatch
+	  path.
+
+config ARCH_HAS_DIRECT_INTERRUPTS
+	bool
+	help
+	  This option is selected by architectures that implement the direct
+	  interrupt hooks, i.e. ARCH_IRQ_DIRECT_CONNECT() and
+	  ARCH_ISR_DIRECT_DECLARE() together with the ARCH_ISR_DIRECT_HEADER(),
+	  ARCH_ISR_DIRECT_FOOTER() and ARCH_ISR_DIRECT_PM() hooks they expand
+	  to. It is a prerequisite for any code using IRQ_DIRECT_CONNECT() or
+	  ISR_DIRECT_DECLARE().
+
+config ARCH_HAS_SEMIHOST
+	bool
+	help
+	  This option is selected by architectures that provide a semihosting
+	  implementation (arch/*/core/semihost.c). It is a prerequisite for
+	  CONFIG_SEMIHOST.
+
+config ARCH_HAS_ISR_TABLES_LOCAL_DECLARATION
+	bool
+	help
+	  This option is selected by architectures that support local
+	  declaration of interrupt tables placed by the linker. It is a
+	  prerequisite for CONFIG_ISR_TABLES_LOCAL_DECLARATION_SUPPORTED.
+
+config ARCH_HAS_CPU_IDLE_HOOKS
+	bool
+	help
+	  This option is selected by architectures that can tell the CPU load
+	  module when the CPU enters and leaves idle (gated by
+	  CONFIG_SYS_IDLE_HOOKS). It requires the idle path to emit
+	  sys_trace_idle() on entry, and the idle window to be closed again by
+	  either of:
+
+	  - sys_trace_idle_exit() after the wait, for architectures that wait with
+	    interrupts locked (Arm, RISC-V). The wait returns without servicing the
+	    interrupt, so the exit hook runs before any ISR.
+	  - sys_trace_isr_enter() at ISR entry, for architectures that wait with
+	    interrupts enabled (x86 "sti; hlt", Xtensa "waiti 0"). There the wake-up
+	    ISR runs first and may reschedule away from the idle thread, which would
+	    defer the exit hook long past the end of idle, so the ISR entry closes
+	    the window instead.
+
+	  It is a prerequisite for the idle-hook CPU load backend
+	  (CONFIG_CPU_LOAD_BACKEND_IDLE_HOOK).
+
+config ARCH_HAS_FWARGS_HANDLER_HOOK
+	bool
+	help
+	  This option is selected by architectures that support calling a firmware
+	  argument handler hook during initialization.
+
 config ARCH_SUPPORTS_COREDUMP
 	bool
 
 config ARCH_SUPPORTS_COREDUMP_THREADS
 	bool
+
+config ARCH_SUPPORTS_COREDUMP_SMP_FREEZE
+	bool
+	help
+	  Architecture can freeze other CPUs during a coredump and capture
+	  their live register state (not just each thread's last-swapped-out
+	  callee-saved context), for accurate backtraces of threads that were
+	  actively running elsewhere at panic time.
 
 config ARCH_SUPPORTS_COREDUMP_PRIV_STACKS
 	bool
@@ -837,6 +1032,31 @@ config ARCH_HAS_SUSPEND_TO_RAM
 config ARCH_HAS_STACK_CANARIES_TLS
 	bool
 
+config STACK_CANARIES_TLS_PREPEND
+	bool
+	depends on STACK_CANARIES_TLS
+	help
+	  The stack canary (.stack_chk.guard) is placed as the first section
+	  in the TLS block at offset 0, before .tdata/.tbss. Required on
+	  architectures where the compiler accesses the canary via a fixed
+	  offset from the TLS base pointer (e.g. RISC-V).
+
+config STACK_CANARIES_TLS_GUARD_REG
+	string
+	default "tp" if RISCV
+	depends on STACK_CANARIES_TLS_PREPEND
+	help
+	  The register used as the TLS base pointer for stack canary access.
+	  Sets -mstack-protector-guard-reg=<reg>.
+
+config STACK_CANARIES_TLS_GUARD_OFFSET
+	int
+	default 0
+	depends on STACK_CANARIES_TLS_PREPEND
+	help
+	  The byte offset from the TLS base register to the stack canary.
+	  Sets -mstack-protector-guard-offset=<offset>.
+
 config ARCH_SUPPORTS_MEM_MAPPED_STACKS
 	bool
 	help
@@ -862,6 +1082,14 @@ config ARCH_HAS_CODE_DATA_RELOCATION
 	help
 	  When selected, the architecture/SoC implements support for
 	  CODE_DATA_RELOCATION in its linker scripts.
+
+config ARCH_HAS_PMU
+	bool
+	help
+	  When set, the CPU or SoC is expected to provide hardware performance
+	  counters usable by the Zephyr PMU API (<zephyr/arch/pmu.h>). For AArch64,
+	  Cortex-A profiles select this option; enable CONFIG_ARM64_PMUV3 to build
+	  the ARMv8-A PMUv3 driver backend.
 
 #
 # Hidden CPU family configs
@@ -1102,7 +1330,10 @@ config FPU
 
 	  If it is necessary for multiple threads to perform concurrent floating
 	  point operations, the "FPU register sharing" option must be enabled to
-	  preserve the floating point registers across context switches.
+	  preserve the floating point registers across context switches. This is
+	  done automatically if the platform enables an architecture-specific option
+	  enabling the compiler to generate FP instructions for general purpose
+	  integer work.
 
 	  Note that this option cannot be selected for the platforms that do not
 	  include a hardware floating point unit; the floating point support for
@@ -1157,7 +1388,7 @@ config CACHE_HAS_MIRRORED_MEMORY_REGIONS
 	  sense when MP_MAX_NUM_CPUS > 1.
 
 config CACHE_DOUBLEMAP
-	bool "Cache double-mapping support"
+	bool "Cache double-mapping support [DEPRECATED]"
 	select CACHE_HAS_MIRRORED_MEMORY_REGIONS
 	select DEPRECATED
 	help
@@ -1174,59 +1405,69 @@ config CACHE_MANAGEMENT
 	  This option enables the cache management functions backed by arch or
 	  driver code.
 
-if CACHE_MANAGEMENT
+config DCACHE_LINE_SIZE_DETECT_SUPPORT
+	bool
+	help
+	  Platform implements querying some SoC register for finding the d-cache
+	  line size.
+
+	  Only the software component (arch/SoC layer, driver) implementing the
+	  cache API shall select this option.
 
 if DCACHE
 
 config DCACHE_LINE_SIZE_DETECT
 	bool "Detect d-cache line size at runtime"
+	depends on CACHE_MANAGEMENT && DCACHE_LINE_SIZE_DETECT_SUPPORT
 	help
-	  This option enables querying some architecture-specific hardware for
-	  finding the d-cache line size at the expense of taking more memory and
-	  code and a slightly increased boot time.
-
-	  If the CPU's d-cache line size is known in advance, disable this option and
-	  manually enter the value for DCACHE_LINE_SIZE or set it in the DT
-	  using the 'd-cache-line-size' property.
+	  Enable querying some SoC register for finding the d-cache
+	  line size at the expense of taking more memory and code and a slightly
+	  increased boot time.
 
 config DCACHE_LINE_SIZE
 	int "d-cache line size"
-	depends on !DCACHE_LINE_SIZE_DETECT
+	range 2 $(UINT32_MAX)
 	default $(dt_node_int_prop_int,/cpus/cpu@0,d-cache-line-size) \
 		  if $(dt_node_has_prop,/cpus/cpu@0,d-cache-line-size)
-	default 0
+	default 64 if 64BIT
+	default 32
 	help
 	  Size in bytes of a CPU d-cache line.
 
-	  Detect automatically at runtime by selecting DCACHE_LINE_SIZE_DETECT.
-
 endif # DCACHE
+
+config ICACHE_LINE_SIZE_DETECT_SUPPORT
+	bool
+	help
+	  Platform implements querying some SoC register for finding the i-cache
+	  line size.
+
+	  Only the software component (arch/SoC layer, driver) implementing the
+	  cache API shall select this option.
 
 if ICACHE
 
 config ICACHE_LINE_SIZE_DETECT
 	bool "Detect i-cache line size at runtime"
+	depends on CACHE_MANAGEMENT && ICACHE_LINE_SIZE_DETECT_SUPPORT
 	help
-	  This option enables querying some architecture-specific hardware for
-	  finding the i-cache line size at the expense of taking more memory and
-	  code and a slightly increased boot time.
-
-	  If the CPU's i-cache line size is known in advance, disable this option and
-	  manually enter the value for ICACHE_LINE_SIZE or set it in the DT
-	  using the 'i-cache-line-size' property.
+	  Enable querying some SoC register for finding the i-cache
+	  line size at the expense of taking more memory and code and a slightly
+	  increased boot time.
 
 config ICACHE_LINE_SIZE
 	int "i-cache line size"
-	depends on !ICACHE_LINE_SIZE_DETECT
+	range 2 $(UINT32_MAX)
 	default $(dt_node_int_prop_int,/cpus/cpu@0,i-cache-line-size) \
 		  if $(dt_node_has_prop,/cpus/cpu@0,i-cache-line-size)
-	default 0
+	default 64 if 64BIT
+	default 32
 	help
 	  Size in bytes of a CPU i-cache line.
 
-	  Detect automatically at runtime by selecting ICACHE_LINE_SIZE_DETECT.
-
 endif # ICACHE
+
+if CACHE_MANAGEMENT
 
 choice CACHE_TYPE
 	prompt "Cache type"

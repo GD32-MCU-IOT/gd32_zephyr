@@ -24,6 +24,17 @@
 #define TEST_DATA_ID         1
 #define TEST_SECTOR_COUNT    5U
 
+/* Free space tests walk a whole sector entry by entry, too slow on large
+ * sectors.
+ */
+#define ZMS_MAX_SECTOR_SIZE_FOR_FREE_SPACE_TEST 8192U
+
+#if defined(CONFIG_ZMS_LOOKUP_CACHE_MANUAL)
+#define TEST_ZMS_LOOKUP_CACHE_SIZE 64
+#elif defined(CONFIG_ZMS_LOOKUP_CACHE)
+#define TEST_ZMS_LOOKUP_CACHE_SIZE CONFIG_ZMS_LOOKUP_CACHE_SIZE
+#endif
+
 static const struct device *const flash_dev = TEST_ZMS_AREA_DEV;
 
 struct zms_fixture {
@@ -169,6 +180,62 @@ ZTEST_F(zms, test_zms_write)
 	zassert_true(err == 0, "zms_mount call failure: %d", err);
 
 	execute_long_pattern_write(TEST_DATA_ID, &fixture->fs);
+}
+
+/*
+ * zms_recover_last_ate() scans allocation table slots downwards from the end
+ * of a sector. As it finds external-data ATEs, their offset and aligned data
+ * length establish the lower bound of that scan: slots below this boundary
+ * belong to the data area and must not be interpreted as ATEs.
+ *
+ * An inline-data ATE following an external-data ATE must preserve that lower
+ * bound. This test creates that sequence, embeds a CRC-valid ATE-shaped
+ * pattern in the payload, and verifies that recovery does not scan far enough
+ * to let the payload alter the recovered data write address.
+ */
+ZTEST_F(zms, test_zms_mount_fake_ate)
+{
+	struct zms_ate fake_ate;
+	uint8_t data[64];
+	uint32_t inline_data = 0;
+	int err;
+	ssize_t len;
+
+	err = zms_mount(&fixture->fs);
+	zassert_ok(err, "zms_mount failed: %d", err);
+
+	/* Fill the data record with erased bytes, then embed a valid-looking ATE. */
+	memset(data, fixture->fs.flash_parameters->erase_value, sizeof(data));
+	memset(&fake_ate, 0, sizeof(fake_ate));
+	fake_ate.cycle_cnt = fixture->fs.sector_cycle;
+	fake_ate.len = 256;
+	fake_ate.id = 0x01000100;
+	fake_ate.offset = UINT32_MAX;
+	fake_ate.crc8 = crc8_ccitt(0xff,
+				  (uint8_t *)&fake_ate + SIZEOF_FIELD(struct zms_ate, crc8),
+				  sizeof(fake_ate) - SIZEOF_FIELD(struct zms_ate, crc8));
+	memcpy(data + sizeof(fake_ate), &fake_ate, sizeof(fake_ate));
+
+	len = zms_write(&fixture->fs, TEST_DATA_ID, data, sizeof(data));
+	zassert_equal(len, sizeof(data), "zms_write failed: %zd", len);
+
+	/*
+	 * The newer inline-data ATE is visited after the external-data ATE during
+	 * the downward scan. It verifies that this inline ATE preserves the data
+	 * boundary established by the external-data ATE.
+	 */
+	len = zms_write(&fixture->fs, TEST_DATA_ID + 1, &inline_data, sizeof(inline_data));
+	zassert_equal(len, sizeof(inline_data), "zms_write of inline data failed: %zd", len);
+
+	/* Simulate a reboot so recovery, rather than the live cursors, is used. */
+	memset(&fixture->fs, 0, sizeof(fixture->fs));
+	(void)setup();
+	err = zms_mount(&fixture->fs);
+	zassert_ok(err, "zms_mount after reboot failed: %d", err);
+
+	zassert_equal(fixture->fs.data_wra, sizeof(data),
+		      "data payload was mistaken for an ATE: data_wra=%llx",
+		      fixture->fs.data_wra);
 }
 
 #ifdef CONFIG_TEST_ZMS_SIMULATOR
@@ -326,6 +393,137 @@ ZTEST_F(zms, test_zms_gc)
 		zassert_mem_equal(buf, rd_buf, sizeof(rd_buf),
 				  "RD buff should be equal to the WR buff");
 	}
+}
+
+ZTEST_F(zms, test_zms_cycle_count_input_validation)
+{
+	int err;
+	uint32_t cycles;
+
+	/* NULL fs / NULL out pointer must be rejected. */
+	err = zms_get_num_cycles(NULL, &cycles);
+	zassert_equal(err, -EINVAL, "expected -EINVAL for NULL fs, got %d", err);
+
+	err = zms_get_num_cycles(&fixture->fs, NULL);
+	zassert_equal(err, -EINVAL, "expected -EINVAL for NULL cycles, got %d", err);
+
+	/* Unmounted filesystem must be rejected. */
+	err = zms_get_num_cycles(&fixture->fs, &cycles);
+	zassert_equal(err, -EACCES, "expected -EACCES on unmounted fs, got %d", err);
+
+	err = zms_get_sector_num_cycles(&fixture->fs, 0, &cycles);
+	zassert_equal(err, -EACCES, "expected -EACCES on unmounted fs, got %d", err);
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	/* NULL fs / NULL out pointer. */
+	err = zms_get_sector_num_cycles(NULL, 0, &cycles);
+	zassert_equal(err, -EINVAL, "expected -EINVAL for NULL fs, got %d", err);
+
+	err = zms_get_sector_num_cycles(&fixture->fs, 0, NULL);
+	zassert_equal(err, -EINVAL, "expected -EINVAL for NULL cycles, got %d", err);
+
+	/* Sector index out of range. */
+	err = zms_get_sector_num_cycles(&fixture->fs, fixture->fs.sector_count, &cycles);
+	zassert_equal(err, -EINVAL, "expected -EINVAL for out-of-range sector, got %d", err);
+}
+
+ZTEST_F(zms, test_zms_cycle_count_increments)
+{
+	int err;
+	uint32_t base_cycles;
+	uint32_t num_cycles;
+	uint32_t sector_cycles;
+	const uint32_t advances = 9;
+
+	fixture->fs.sector_count = 3;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	err = zms_get_num_cycles(&fixture->fs, &base_cycles);
+	zassert_true(err == 0, "zms_get_num_cycles failed: %d", err);
+
+	/* Each call to zms_sector_use_next advances the active sector by one;
+	 * after sector_count advances every sector has been recycled once and
+	 * the maximum cycle count must have grown by exactly 1.
+	 */
+	for (uint32_t i = 0; i < advances; i++) {
+		err = zms_sector_use_next(&fixture->fs);
+		zassert_true(err == 0, "zms_sector_use_next failed at %u: %d", i, err);
+	}
+
+	err = zms_get_num_cycles(&fixture->fs, &num_cycles);
+	zassert_true(err == 0, "zms_get_num_cycles failed: %d", err);
+	zassert_equal(num_cycles, base_cycles + (advances / fixture->fs.sector_count),
+		      "num_cycles=%u expected=%u (base=%u)", num_cycles,
+		      base_cycles + (advances / fixture->fs.sector_count), base_cycles);
+
+	/* Each individual sector must report a non-zero, in-range cycle count. */
+	for (uint32_t s = 0; s < fixture->fs.sector_count; s++) {
+		err = zms_get_sector_num_cycles(&fixture->fs, s, &sector_cycles);
+		zassert_true(err == 0, "zms_get_sector_num_cycles(%u) failed: %d", s, err);
+		zassert_true(sector_cycles <= num_cycles,
+			     "sector %u cycles=%u exceeds max=%u", s, sector_cycles,
+			     num_cycles);
+	}
+}
+
+ZTEST_F(zms, test_zms_cycle_count_persistence)
+{
+	int err;
+	uint32_t base_cycles;
+	uint32_t num_cycles_before;
+	uint32_t num_cycles_after_clear;
+	uint32_t num_cycles_after_remount;
+	const uint32_t advances = 6;
+
+	fixture->fs.sector_count = 3;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	err = zms_get_num_cycles(&fixture->fs, &base_cycles);
+	zassert_true(err == 0, "zms_get_num_cycles failed: %d", err);
+
+	for (uint32_t i = 0; i < advances; i++) {
+		err = zms_sector_use_next(&fixture->fs);
+		zassert_true(err == 0, "zms_sector_use_next failed at %u: %d", i, err);
+	}
+
+	err = zms_get_num_cycles(&fixture->fs, &num_cycles_before);
+	zassert_true(err == 0, "zms_get_num_cycles failed: %d", err);
+	zassert_true(num_cycles_before > base_cycles,
+		     "cycle count did not advance: before=%u base=%u", num_cycles_before,
+		     base_cycles);
+
+	/* zms_clear must not roll the cycle counter back: the per-sector
+	 * full_cycle_cnt is preserved (and bumped) by zms_wipe_partition.
+	 */
+	err = zms_clear(&fixture->fs);
+	zassert_true(err == 0, "zms_clear failed: %d", err);
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount (after clear) call failure: %d", err);
+
+	err = zms_get_num_cycles(&fixture->fs, &num_cycles_after_clear);
+	zassert_true(err == 0, "zms_get_num_cycles failed: %d", err);
+	zassert_true(num_cycles_after_clear >= num_cycles_before,
+		     "cycle count regressed across zms_clear: before=%u after=%u",
+		     num_cycles_before, num_cycles_after_clear);
+
+	/* Re-mount and ensure the cycle count survives, exercising the
+	 * full_cycle_cnt persistence path.
+	 */
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount (remount) call failure: %d", err);
+
+	err = zms_get_num_cycles(&fixture->fs, &num_cycles_after_remount);
+	zassert_true(err == 0, "zms_get_num_cycles failed: %d", err);
+	zassert_equal(num_cycles_after_remount, num_cycles_after_clear,
+		      "cycle count not persisted across remount: after_clear=%u after_remount=%u",
+		      num_cycles_after_clear, num_cycles_after_remount);
 }
 
 static void write_content(uint32_t max_id, uint32_t begin, uint32_t end, struct zms_fs *fs)
@@ -715,6 +913,7 @@ ZTEST_F(zms, test_zms_gc_corrupt_ate)
 	struct zms_ate close_ate;
 	int err;
 
+	(void)memset(&close_ate, 0xff, sizeof(struct zms_ate));
 	close_ate.id = ZMS_HEAD_ID;
 	close_ate.offset = fixture->fs.sector_size / 2;
 	close_ate.len = 0;
@@ -722,6 +921,7 @@ ZTEST_F(zms, test_zms_gc_corrupt_ate)
 		crc8_ccitt(0xff, (uint8_t *)&close_ate + SIZEOF_FIELD(struct zms_ate, crc8),
 			   sizeof(struct zms_ate) - SIZEOF_FIELD(struct zms_ate, crc8));
 
+	(void)memset(&corrupt_ate, 0xff, sizeof(struct zms_ate));
 	corrupt_ate.id = 0xdeadbeef;
 	corrupt_ate.offset = 0;
 	corrupt_ate.len = 20;
@@ -757,8 +957,15 @@ static size_t num_matching_cache_entries(uint64_t addr, bool compare_sector_only
 {
 	size_t num = 0;
 	uint64_t mask = compare_sector_only ? ADDR_SECT_MASK : UINT64_MAX;
+	size_t cache_size;
 
-	for (int i = 0; i < CONFIG_ZMS_LOOKUP_CACHE_SIZE; i++) {
+#if defined(CONFIG_ZMS_LOOKUP_CACHE_MANUAL)
+	cache_size = fs->lookup_cache_size;
+#else
+	cache_size = TEST_ZMS_LOOKUP_CACHE_SIZE;
+#endif
+
+	for (size_t i = 0; i < cache_size; i++) {
 		if ((fs->lookup_cache[i] & mask) == addr) {
 			num++;
 		}
@@ -769,26 +976,49 @@ static size_t num_matching_cache_entries(uint64_t addr, bool compare_sector_only
 
 static size_t num_occupied_cache_entries(struct zms_fs *fs)
 {
-	return CONFIG_ZMS_LOOKUP_CACHE_SIZE -
+#if defined(CONFIG_ZMS_LOOKUP_CACHE_MANUAL)
+	return fs->lookup_cache_size -
 	       num_matching_cache_entries(ZMS_LOOKUP_CACHE_NO_ADDR, false, fs);
+#else
+	return TEST_ZMS_LOOKUP_CACHE_SIZE -
+	       num_matching_cache_entries(ZMS_LOOKUP_CACHE_NO_ADDR, false, fs);
+#endif
+}
+#endif
+
+#ifdef CONFIG_ZMS_LOOKUP_CACHE
+static int setup_lookup_cache(struct zms_fs *fs)
+{
+#if defined(CONFIG_ZMS_LOOKUP_CACHE_MANUAL)
+	static uint64_t cache_buffer[TEST_ZMS_LOOKUP_CACHE_SIZE];
+
+	return zms_set_lookup_cache(fs, cache_buffer, ARRAY_SIZE(cache_buffer));
+#else
+	return 0;
+#endif
 }
 #endif
 
 /*
- * Test that ZMS lookup cache is properly rebuilt on zms_mount(), or initialized
- * to ZMS_LOOKUP_CACHE_NO_ADDR if the store is empty.
+ * Test that manual lookup cache is properly initialized when a buffer is provided,
+ * updated after writes, and rebuilt on zms_mount() when the store is non-empty.
  */
-ZTEST_F(zms, test_zms_cache_init)
+ZTEST_F(zms, test_zms_manual_cache)
 {
-#ifdef CONFIG_ZMS_LOOKUP_CACHE
+#ifdef CONFIG_ZMS_LOOKUP_CACHE_MANUAL
 	int err;
 	size_t num;
 	uint64_t ate_addr;
 	uint8_t data = 0;
+	static uint64_t cache_buffer[TEST_ZMS_LOOKUP_CACHE_SIZE];
 
 	/* Test cache initialization when the store is empty */
 
 	fixture->fs.sector_count = 3;
+
+	err = zms_set_lookup_cache(&fixture->fs, cache_buffer, ARRAY_SIZE(cache_buffer));
+	zassert_true(err == 0, "zms_set_lookup_cache call failure: %d", err);
+
 	err = zms_mount(&fixture->fs);
 	zassert_true(err == 0, "zms_mount call failure: %d", err);
 
@@ -809,7 +1039,91 @@ ZTEST_F(zms, test_zms_cache_init)
 
 	/* Test cache initialization when the store is non-empty */
 
-	memset(fixture->fs.lookup_cache, 0xAA, sizeof(fixture->fs.lookup_cache));
+	memset(fixture->fs.lookup_cache, 0xAA,
+	       TEST_ZMS_LOOKUP_CACHE_SIZE * sizeof(uint64_t));
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	num = num_occupied_cache_entries(&fixture->fs);
+	zassert_equal(num, 1, "uninitialized cache after restart");
+
+	num = num_matching_cache_entries(ate_addr, false, &fixture->fs);
+	zassert_equal(num, 1, "invalid cache entry after restart");
+
+	err = zms_set_lookup_cache(&fixture->fs, cache_buffer, ARRAY_SIZE(cache_buffer));
+	zassert_equal(err, -EBUSY, "zms_set_lookup_cache should fail after mount: %d", err);
+#else
+	ztest_test_skip();
+#endif
+}
+
+/*
+ * Test that manual lookup cache is disabled when zms_set_lookup_cache() is not called.
+ * The cache pointer should remain NULL and operations should still work correctly.
+ */
+ZTEST_F(zms, test_zms_manual_cache_disabled)
+{
+#ifdef CONFIG_ZMS_LOOKUP_CACHE_MANUAL
+	int err;
+	uint8_t data = 0;
+
+	fixture->fs.sector_count = 3;
+	fixture->fs.lookup_cache = NULL;
+	fixture->fs.lookup_cache_size = 0;
+
+	/* Do not call zms_set_lookup_cache() - cache should be disabled */
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	err = zms_write(&fixture->fs, 1, &data, sizeof(data));
+	zassert_equal(err, sizeof(data), "zms_write call failure: %d", err);
+
+	zassert_true(fixture->fs.lookup_cache == NULL, "cache should be disabled");
+#else
+	ztest_test_skip();
+#endif
+}
+
+/*
+ * Test that ZMS lookup cache is properly rebuilt on zms_mount(), or initialized
+ * to ZMS_LOOKUP_CACHE_NO_ADDR if the store is empty.
+ */
+ZTEST_F(zms, test_zms_cache_init)
+{
+#ifdef CONFIG_ZMS_LOOKUP_CACHE
+	int err;
+	size_t num;
+	uint64_t ate_addr;
+	uint8_t data = 0;
+
+	/* Test cache initialization when the store is empty */
+
+	fixture->fs.sector_count = 3;
+	err = setup_lookup_cache(&fixture->fs);
+	zassert_true(err == 0, "setup_lookup_cache call failure: %d", err);
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	num = num_occupied_cache_entries(&fixture->fs);
+	zassert_equal(num, 0, "uninitialized cache");
+
+	/* Test cache update after zms_write() */
+
+	ate_addr = fixture->fs.ate_wra;
+	err = zms_write(&fixture->fs, 1, &data, sizeof(data));
+	zassert_equal(err, sizeof(data), "zms_write call failure: %d", err);
+
+	num = num_occupied_cache_entries(&fixture->fs);
+	zassert_equal(num, 1, "cache not updated after write");
+
+	num = num_matching_cache_entries(ate_addr, false, &fixture->fs);
+	zassert_equal(num, 1, "invalid cache entry after write");
+
+	/* Test cache initialization when the store is non-empty */
+
+	memset(fixture->fs.lookup_cache, 0xAA,
+	       TEST_ZMS_LOOKUP_CACHE_SIZE * sizeof(uint64_t));
 	err = zms_mount(&fixture->fs);
 	zassert_true(err == 0, "zms_mount call failure: %d", err);
 
@@ -834,27 +1148,29 @@ ZTEST_F(zms, test_zms_cache_collision)
 	uint16_t data;
 
 	fixture->fs.sector_count = 4;
+	err = setup_lookup_cache(&fixture->fs);
+	zassert_true(err == 0, "setup_lookup_cache call failure: %d", err);
 	err = zms_mount(&fixture->fs);
 	zassert_true(err == 0, "zms_mount call failure: %d", err);
 
-	for (int id = 0; id < CONFIG_ZMS_LOOKUP_CACHE_SIZE + 1; id++) {
+	for (int id = 0; id < TEST_ZMS_LOOKUP_CACHE_SIZE + 1; id++) {
 		data = id;
 		err = zms_write(&fixture->fs, id, &data, sizeof(data));
 		zassert_equal(err, sizeof(data), "zms_write call failure: %d", err);
 	}
 
-	for (int id = 0; id < CONFIG_ZMS_LOOKUP_CACHE_SIZE + 1; id++) {
+	for (int id = 0; id < TEST_ZMS_LOOKUP_CACHE_SIZE + 1; id++) {
 		err = zms_read(&fixture->fs, id, &data, sizeof(data));
 		zassert_equal(err, sizeof(data), "zms_read call failure: %d", err);
 		zassert_equal(data, id, "incorrect data read");
 	}
 
-	for (int id = 0; id < CONFIG_ZMS_LOOKUP_CACHE_SIZE + 1; id++) {
+	for (int id = 0; id < TEST_ZMS_LOOKUP_CACHE_SIZE + 1; id++) {
 		err = zms_delete(&fixture->fs, id);
 		zassert_equal(0, err, "zms_delete failed: %d", err);
 	}
 
-	for (int id = 0; id < CONFIG_ZMS_LOOKUP_CACHE_SIZE + 1; id++) {
+	for (int id = 0; id < TEST_ZMS_LOOKUP_CACHE_SIZE + 1; id++) {
 		err = zms_read(&fixture->fs, id, &data, sizeof(data));
 		zassert_equal(-ENOENT, err, "zms_delete failed: %d", err);
 	}
@@ -874,6 +1190,8 @@ ZTEST_F(zms, test_zms_cache_gc)
 	uint16_t data = 0;
 
 	fixture->fs.sector_count = 3;
+	err = setup_lookup_cache(&fixture->fs);
+	zassert_true(err == 0, "setup_lookup_cache call failure: %d", err);
 	err = zms_mount(&fixture->fs);
 	zassert_true(err == 0, "zms_mount call failure: %d", err);
 
@@ -905,7 +1223,7 @@ ZTEST_F(zms, test_zms_cache_gc)
 	 */
 
 	num = num_matching_cache_entries(0ULL << ADDR_SECT_SHIFT, true, &fixture->fs);
-	zassert_equal(num, 0, "not invalidated cache entries aftetr gc");
+	zassert_equal(num, 0, "not invalidated cache entries after gc");
 
 	num = num_matching_cache_entries(2ULL << ADDR_SECT_SHIFT, true, &fixture->fs);
 	zassert_equal(num, 2, "invalid cache content after gc");
@@ -920,18 +1238,20 @@ ZTEST_F(zms, test_zms_cache_gc)
 ZTEST_F(zms, test_zms_cache_hash_quality)
 {
 #ifdef CONFIG_ZMS_LOOKUP_CACHE
-	const size_t MIN_CACHE_OCCUPANCY = CONFIG_ZMS_LOOKUP_CACHE_SIZE * 6 / 10;
+	const size_t MIN_CACHE_OCCUPANCY = TEST_ZMS_LOOKUP_CACHE_SIZE * 6 / 10;
 	int err;
 	size_t num;
 	uint32_t id;
 	uint16_t data;
 
+	err = setup_lookup_cache(&fixture->fs);
+	zassert_true(err == 0, "setup_lookup_cache call failure: %d", err);
 	err = zms_mount(&fixture->fs);
 	zassert_true(err == 0, "zms_mount call failure: %d", err);
 
-	/* Write ZMS IDs from 0 to CONFIG_ZMS_LOOKUP_CACHE_SIZE - 1 */
+	/* Write ZMS IDs from 0 to TEST_ZMS_LOOKUP_CACHE_SIZE - 1 */
 
-	for (int i = 0; i < CONFIG_ZMS_LOOKUP_CACHE_SIZE; i++) {
+	for (int i = 0; i < TEST_ZMS_LOOKUP_CACHE_SIZE; i++) {
 		id = i;
 		data = 0;
 
@@ -943,7 +1263,7 @@ ZTEST_F(zms, test_zms_cache_hash_quality)
 
 	num = num_occupied_cache_entries(&fixture->fs);
 	TC_PRINT("Cache occupancy: %u\n", (unsigned int)num);
-	zassert_between_inclusive(num, MIN_CACHE_OCCUPANCY, CONFIG_ZMS_LOOKUP_CACHE_SIZE,
+	zassert_between_inclusive(num, MIN_CACHE_OCCUPANCY, TEST_ZMS_LOOKUP_CACHE_SIZE,
 				  "too low cache occupancy - poor hash quality");
 
 	err = zms_clear(&fixture->fs);
@@ -952,9 +1272,9 @@ ZTEST_F(zms, test_zms_cache_hash_quality)
 	err = zms_mount(&fixture->fs);
 	zassert_true(err == 0, "zms_mount call failure: %d", err);
 
-	/* Write CONFIG_ZMS_LOOKUP_CACHE_SIZE ZMS IDs that form the following series: 0, 4, 8... */
+	/* Write TEST_ZMS_LOOKUP_CACHE_SIZE ZMS IDs that form the following series: 0, 4, 8... */
 
-	for (int i = 0; i < CONFIG_ZMS_LOOKUP_CACHE_SIZE; i++) {
+	for (int i = 0; i < TEST_ZMS_LOOKUP_CACHE_SIZE; i++) {
 		id = i * 4;
 		data = 0;
 
@@ -966,7 +1286,7 @@ ZTEST_F(zms, test_zms_cache_hash_quality)
 
 	num = num_occupied_cache_entries(&fixture->fs);
 	TC_PRINT("Cache occupancy: %u\n", (unsigned int)num);
-	zassert_between_inclusive(num, MIN_CACHE_OCCUPANCY, CONFIG_ZMS_LOOKUP_CACHE_SIZE,
+	zassert_between_inclusive(num, MIN_CACHE_OCCUPANCY, TEST_ZMS_LOOKUP_CACHE_SIZE,
 				  "too low cache occupancy - poor hash quality");
 #else
 	ztest_test_skip();
@@ -1128,6 +1448,11 @@ ZTEST_F(zms, test_zms_free_space)
 	bool do_check_delete;
 
 	fixture->fs.sector_count = 2;
+
+	/* Too slow on large sectors. */
+	if (fixture->fs.sector_size > ZMS_MAX_SECTOR_SIZE_FOR_FREE_SPACE_TEST) {
+		ztest_test_skip();
+	}
 
 	err = zms_mount(&fixture->fs);
 	zassert_true(err == 0, "zms_mount call failure: %d", err);
@@ -1369,6 +1694,11 @@ ZTEST_F(zms, test_zms_free_space_5sectors)
 
 	fixture->fs.sector_count = 5;
 
+	/* Same reason as in test_zms_free_space. */
+	if (fixture->fs.sector_size > ZMS_MAX_SECTOR_SIZE_FOR_FREE_SPACE_TEST) {
+		ztest_test_skip();
+	}
+
 	err = zms_mount(&fixture->fs);
 	zassert_true(err == 0, "zms_mount call failure: %d", err);
 
@@ -1531,4 +1861,988 @@ ZTEST_F(zms, test_zms_mount_force)
 	len = zms_read(&fixture->fs, 1, &test_data, sizeof(test_data));
 	zassert_equal(len, sizeof(test_data), "zms_read after recovery failed: %d", len);
 	zassert_equal(test_data, 0xDEADBEEF, "read data mismatch after recovery");
+}
+
+ZTEST_F(zms, test_zms_read_evil_ate)
+{
+	int err;
+	ssize_t len;
+	off_t ate_wra_off;
+	size_t ate_size;
+	size_t crc8_off;
+	uint8_t buffer[16] = {0};
+	uint8_t evil[16] = {
+		0x50, 0x01, 0x03, 0x00,
+		0x03, 0x00, 0x00, 0x00,
+		0x68, 0x65, 0x33, 0x00,
+		0x00, 0x00, 0x00, 0x00,
+	};
+	struct zms_ate fake_ate;
+
+#ifdef CONFIG_ZMS_LOOKUP_CACHE
+	ztest_test_skip();
+#endif
+
+	/* Start with a clean slate. */
+	erase_test_partition();
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	len = zms_write(&fixture->fs, 2, evil, sizeof(evil));
+	zassert_equal(len, sizeof(evil), "zms_write(id=2) failed: %zd", len);
+
+	len = zms_write(&fixture->fs, 3, evil, sizeof(evil));
+	zassert_equal(len, sizeof(evil), "zms_write(id=3) failed: %zd", len);
+
+	err = zms_delete(&fixture->fs, 3);
+	zassert_equal(err, 0, "zms_delete(id=3) failed: %d", err);
+
+	/* Put a valid-looking stale ATE into the unwritten slot at fs->ate_wra. */
+	memset(&fake_ate, 0, sizeof(fake_ate));
+	fake_ate.id = 3;
+	fake_ate.len = 3;
+	fake_ate.cycle_cnt = fixture->fs.sector_cycle;
+	fake_ate.data[0] = 'h';
+	fake_ate.data[1] = 'e';
+	fake_ate.data[2] = '3';
+	ate_size = sizeof(struct zms_ate);
+	crc8_off = SIZEOF_FIELD(struct zms_ate, crc8);
+	fake_ate.crc8 = crc8_ccitt(0xff,
+				  (uint8_t *)&fake_ate + crc8_off,
+				  ate_size - crc8_off);
+
+	ate_wra_off = fixture->fs.offset +
+		      (fixture->fs.sector_size * SECTOR_NUM(fixture->fs.ate_wra)) +
+		      SECTOR_OFFSET(fixture->fs.ate_wra);
+	err = flash_write(fixture->fs.flash_device, ate_wra_off, &fake_ate, sizeof(fake_ate));
+	zassert_equal(err, 0, "flash_write(fake_ate) failed: %d", err);
+
+	len = zms_read(&fixture->fs, 3, buffer, sizeof(buffer));
+	zassert_equal(len, -ENOENT, "zms_read(id=3) should return -ENOENT, got %zd", len);
+}
+
+ZTEST_F(zms, test_zms_iter_empty_partition)
+{
+	int err;
+	struct zms_iter iter;
+	zms_id_t id;
+	size_t len;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	/* Initialize iterator on empty partition */
+	err = zms_iter_init(&fixture->fs, &iter);
+	zassert_equal(err, 0, "zms_iter_init failed: %d", err);
+
+	/* Should immediately return 0 (no entries) */
+	err = zms_iter_next(&fixture->fs, &iter, &id, &len, NULL, 0);
+	zassert_equal(err, 0, "zms_iter_next should return 0 on empty partition: %d", err);
+}
+
+ZTEST_F(zms, test_zms_iter_single_entry)
+{
+	int err;
+	struct zms_iter iter;
+	zms_id_t id;
+	size_t len;
+	uint32_t test_data = 0xDEADBEEFU;
+	ssize_t written;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	/* Write a single entry */
+	written = zms_write(&fixture->fs, 100, &test_data, sizeof(test_data));
+	zassert_equal(written, sizeof(test_data), "zms_write failed: %zd", written);
+
+	/* Initialize iterator */
+	err = zms_iter_init(&fixture->fs, &iter);
+	zassert_equal(err, 0, "zms_iter_init failed: %d", err);
+
+	/* Should find the entry */
+	err = zms_iter_next(&fixture->fs, &iter, &id, &len, NULL, 0);
+	zassert_equal(err, 1, "zms_iter_next should find entry: %d", err);
+	zassert_equal(id, 100, "ID mismatch: got %llu", (unsigned long long)id);
+	zassert_equal(len, sizeof(test_data), "len mismatch: got %zu", len);
+
+	/* Second call should return 0 (no more entries) */
+	err = zms_iter_next(&fixture->fs, &iter, &id, &len, NULL, 0);
+	zassert_equal(err, 0, "zms_iter_next should return 0 after last entry: %d", err);
+}
+
+ZTEST_F(zms, test_zms_iter_multiple_entries)
+{
+	int err;
+	struct zms_iter iter;
+	zms_id_t id;
+	size_t len;
+	uint32_t data1 = 0x11111111;
+	uint32_t data2 = 0x22222222;
+	uint32_t data3 = 0x33333333;
+	int found_count = 0;
+	zms_id_t found_ids[3] = {0};
+	ssize_t written;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	/* Write three distinct entries */
+	written = zms_write(&fixture->fs, 200, &data1, sizeof(data1));
+	zassert_equal(written, sizeof(data1), "zms_write ID 200 failed: %zd", written);
+
+	written = zms_write(&fixture->fs, 201, &data2, sizeof(data2));
+	zassert_equal(written, sizeof(data2), "zms_write ID 201 failed: %zd", written);
+
+	written = zms_write(&fixture->fs, 202, &data3, sizeof(data3));
+	zassert_equal(written, sizeof(data3), "zms_write ID 202 failed: %zd", written);
+
+	/* Initialize iterator */
+	err = zms_iter_init(&fixture->fs, &iter);
+	zassert_equal(err, 0, "zms_iter_init failed: %d", err);
+
+	/* Collect all entries */
+	while (1) {
+		err = zms_iter_next(&fixture->fs, &iter, &id, &len, NULL, 0);
+		if (err == 0) {
+			break;
+		}
+		zassert_equal(err, 1, "zms_iter_next returned error: %d", err);
+		zassert_equal(len, sizeof(uint32_t), "len mismatch for ID %llu: got %zu",
+			      (unsigned long long)id, len);
+
+		zassert_true(found_count < 3, "Found more than 3 entries");
+		found_ids[found_count] = id;
+		found_count++;
+	}
+
+	/* Verify all three entries were found */
+	zassert_equal(found_count, 3, "Expected 3 entries, found: %d", found_count);
+
+	/* Verify all IDs were found (order may vary due to reverse walk) */
+	bool found_200 = false, found_201 = false, found_202 = false;
+
+	for (int i = 0; i < found_count; i++) {
+		if (found_ids[i] == 200) {
+			found_200 = true;
+		}
+		if (found_ids[i] == 201) {
+			found_201 = true;
+		}
+		if (found_ids[i] == 202) {
+			found_202 = true;
+		}
+	}
+	zassert_true(found_200, "ID 200 not found");
+	zassert_true(found_201, "ID 201 not found");
+	zassert_true(found_202, "ID 202 not found");
+}
+
+static bool iter_predicate_id_ge_0x20(zms_id_t id)
+{
+	return id >= (zms_id_t)0x20;
+}
+
+ZTEST_F(zms, test_zms_iter_id_mask)
+{
+	int err;
+	struct zms_iter iter;
+	struct zms_iter_config config = {
+		.mask_id = (zms_id_t)0xFF,
+		.use_mask = true,
+	};
+	zms_id_t id;
+	size_t len;
+	uint32_t data1 = 0x11111111;
+	uint32_t data2 = 0x22222222;
+	uint32_t data3 = 0x33333333;
+	int found_count = 0;
+	bool found_id_05 = false;
+	bool found_id_a0 = false;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0x05, &data1, sizeof(data1)),
+		      sizeof(data1), "zms_write ID 0x05 failed");
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0xA0, &data2, sizeof(data2)),
+		      sizeof(data2), "zms_write ID 0xA0 failed");
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0x1A0, &data3, sizeof(data3)),
+		      sizeof(data3), "zms_write ID 0x1A0 failed");
+
+	err = zms_iter_init_with_config(&fixture->fs, &iter, &config);
+	zassert_equal(err, 0, "zms_iter_init_with_config failed: %d", err);
+
+	while ((err = zms_iter_next(&fixture->fs, &iter, &id, &len, NULL, 0)) == 1) {
+		zassert_equal(len, sizeof(uint32_t), "len mismatch: %zu", len);
+		found_count++;
+
+		if (id == (zms_id_t)0x05) {
+			found_id_05 = true;
+		} else if (id == (zms_id_t)0xA0) {
+			found_id_a0 = true;
+		} else {
+			zassert_unreachable("Unexpected ID returned by masked iterator");
+		}
+	}
+
+	zassert_equal(err, 0, "zms_iter_next returned unexpected error: %d", err);
+	zassert_equal(found_count, 2, "Expected 2 entries with mask, found: %d", found_count);
+	zassert_true(found_id_05, "ID 0x05 not found with mask");
+	zassert_true(found_id_a0, "ID 0xA0 not found with mask");
+}
+
+ZTEST_F(zms, test_zms_iter_config_default_filters)
+{
+	int err;
+	struct zms_iter iter;
+	struct zms_iter_config config = {0};
+	zms_id_t id;
+	size_t len;
+	uint32_t data = 0xA5A5A5A5U;
+	int found_count = 0;
+	bool found_id_0 = false;
+	bool found_id_ff = false;
+	bool found_id_100 = false;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0x00, &data, sizeof(data)),
+		      sizeof(data), "zms_write ID 0x00 failed");
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0xFF, &data, sizeof(data)),
+		      sizeof(data), "zms_write ID 0xFF failed");
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0x100, &data, sizeof(data)),
+		      sizeof(data), "zms_write ID 0x100 failed");
+
+	err = zms_iter_init_with_config(&fixture->fs, &iter, &config);
+	zassert_equal(err, 0, "zms_iter_init_with_config failed: %d", err);
+
+	while ((err = zms_iter_next(&fixture->fs, &iter, &id, &len, NULL, 0)) == 1) {
+		zassert_equal(len, sizeof(uint32_t), "len mismatch: %zu", len);
+		found_count++;
+
+		if (id == (zms_id_t)0x00) {
+			found_id_0 = true;
+		} else if (id == (zms_id_t)0xFF) {
+			found_id_ff = true;
+		} else if (id == (zms_id_t)0x100) {
+			found_id_100 = true;
+		} else {
+			zassert_unreachable("Unexpected ID returned by default config iterator");
+		}
+	}
+
+	zassert_equal(err, 0, "zms_iter_next returned unexpected error: %d", err);
+	zassert_equal(found_count, 3, "Expected 3 entries with default config, found: %d",
+		      found_count);
+	zassert_true(found_id_0, "ID 0x00 not found with default config");
+	zassert_true(found_id_ff, "ID 0xFF not found with default config");
+	zassert_true(found_id_100, "ID 0x100 not found with default config");
+}
+
+ZTEST_F(zms, test_zms_iter_id_range)
+{
+	int err;
+	struct zms_iter iter;
+	struct zms_iter_config config = {
+		.min_id = (zms_id_t)0x20,
+		.max_id = (zms_id_t)0xA0,
+		.use_range = true,
+	};
+	zms_id_t id;
+	size_t len;
+	uint32_t data = 0x11111111;
+	int found_count = 0;
+	bool found_id_20 = false;
+	bool found_id_a0 = false;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0x05, &data, sizeof(data)),
+		      sizeof(data), "zms_write ID 0x05 failed");
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0x20, &data, sizeof(data)),
+		      sizeof(data), "zms_write ID 0x20 failed");
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0xA0, &data, sizeof(data)),
+		      sizeof(data), "zms_write ID 0xA0 failed");
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0xA1, &data, sizeof(data)),
+		      sizeof(data), "zms_write ID 0xA1 failed");
+
+	err = zms_iter_init_with_config(&fixture->fs, &iter, &config);
+	zassert_equal(err, 0, "zms_iter_init_with_config failed: %d", err);
+
+	while ((err = zms_iter_next(&fixture->fs, &iter, &id, &len, NULL, 0)) == 1) {
+		zassert_equal(len, sizeof(uint32_t), "len mismatch: %zu", len);
+		found_count++;
+
+		if (id == (zms_id_t)0x20) {
+			found_id_20 = true;
+		} else if (id == (zms_id_t)0xA0) {
+			found_id_a0 = true;
+		} else {
+			zassert_unreachable("Unexpected ID returned by range iterator");
+		}
+	}
+
+	zassert_equal(err, 0, "zms_iter_next returned unexpected error: %d", err);
+	zassert_equal(found_count, 2, "Expected 2 entries in range, found: %d", found_count);
+	zassert_true(found_id_20, "ID 0x20 not found in range");
+	zassert_true(found_id_a0, "ID 0xA0 not found in range");
+}
+
+ZTEST_F(zms, test_zms_iter_predicate)
+{
+	int err;
+	struct zms_iter iter;
+	struct zms_iter_config config = {
+		.use_predicate = true,
+		.predicate_func = iter_predicate_id_ge_0x20,
+	};
+	zms_id_t id;
+	size_t len;
+	uint32_t data = 0x11111111;
+	int found_count = 0;
+	bool found_id_20 = false;
+	bool found_id_a0 = false;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0x05, &data, sizeof(data)),
+		      sizeof(data), "zms_write ID 0x05 failed");
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0x20, &data, sizeof(data)),
+		      sizeof(data), "zms_write ID 0x20 failed");
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0xA0, &data, sizeof(data)),
+		      sizeof(data), "zms_write ID 0xA0 failed");
+
+	err = zms_iter_init_with_config(&fixture->fs, &iter, &config);
+	zassert_equal(err, 0, "zms_iter_init_with_config failed: %d", err);
+
+	while ((err = zms_iter_next(&fixture->fs, &iter, &id, &len, NULL, 0)) == 1) {
+		zassert_equal(len, sizeof(uint32_t), "len mismatch: %zu", len);
+		found_count++;
+
+		if (id == (zms_id_t)0x20) {
+			found_id_20 = true;
+		} else if (id == (zms_id_t)0xA0) {
+			found_id_a0 = true;
+		} else {
+			zassert_unreachable("Unexpected ID returned by predicate iterator");
+		}
+	}
+
+	zassert_equal(err, 0, "zms_iter_next returned unexpected error: %d", err);
+	zassert_equal(found_count, 2, "Expected 2 entries from predicate, found: %d", found_count);
+	zassert_true(found_id_20, "ID 0x20 not found with predicate");
+	zassert_true(found_id_a0, "ID 0xA0 not found with predicate");
+}
+
+ZTEST_F(zms, test_zms_iter_update_only_latest)
+{
+	int err;
+	struct zms_iter iter;
+	zms_id_t id;
+	size_t len;
+	uint32_t data_v1 = 0x11111111;
+	uint32_t data_v2 = 0x22222222;
+	ssize_t written;
+	uint32_t read_data;
+	ssize_t read_len;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	/* Write same ID twice with different data */
+	written = zms_write(&fixture->fs, 300, &data_v1, sizeof(data_v1));
+	zassert_equal(written, sizeof(data_v1), "zms_write v1 failed: %zd", written);
+
+	written = zms_write(&fixture->fs, 300, &data_v2, sizeof(data_v2));
+	zassert_equal(written, sizeof(data_v2), "zms_write v2 failed: %zd", written);
+
+	/* Initialize iterator */
+	err = zms_iter_init(&fixture->fs, &iter);
+	zassert_equal(err, 0, "zms_iter_init failed: %d", err);
+
+	/* Should find ID 300 exactly once (the latest version) */
+	err = zms_iter_next(&fixture->fs, &iter, &id, &len, NULL, 0);
+	zassert_equal(err, 1, "zms_iter_next should find entry: %d", err);
+	zassert_equal(id, 300, "ID mismatch: got %llu", (unsigned long long)id);
+	zassert_equal(len, sizeof(data_v2), "len mismatch: got %zu", len);
+
+	/* Verify it's the latest data by reading it back */
+	read_len = zms_read(&fixture->fs, 300, &read_data, sizeof(read_data));
+	zassert_equal(read_len, sizeof(read_data), "zms_read failed: %zd", read_len);
+	zassert_equal(read_data, data_v2, "Should read latest version: got 0x%x", read_data);
+
+	/* Second iter_next should return 0 (only one unique ID) */
+	err = zms_iter_next(&fixture->fs, &iter, &id, &len, NULL, 0);
+	zassert_equal(err, 0, "zms_iter_next should return 0 after last entry: %d", err);
+}
+
+ZTEST_F(zms, test_zms_iter_deleted_entries)
+{
+	int err;
+	struct zms_iter iter;
+	zms_id_t id;
+	size_t len;
+	uint32_t data1 = 0x11111111;
+	uint32_t data2 = 0x22222222;
+	int found_count = 0;
+	ssize_t written;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	/* Write two entries, then delete one */
+	written = zms_write(&fixture->fs, 400, &data1, sizeof(data1));
+	zassert_equal(written, sizeof(data1), "zms_write ID 400 failed: %zd", written);
+
+	written = zms_write(&fixture->fs, 401, &data2, sizeof(data2));
+	zassert_equal(written, sizeof(data2), "zms_write ID 401 failed: %zd", written);
+
+	/* Delete ID 400 */
+	err = zms_delete(&fixture->fs, 400);
+	zassert_equal(err, 0, "zms_delete failed: %d", err);
+
+	/* Initialize iterator */
+	err = zms_iter_init(&fixture->fs, &iter);
+	zassert_equal(err, 0, "zms_iter_init failed: %d", err);
+
+	/* Iterator should only find ID 401 (ID 400 is deleted) */
+	err = zms_iter_next(&fixture->fs, &iter, &id, &len, NULL, 0);
+	zassert_equal(err, 1, "zms_iter_next should find entry: %d", err);
+	zassert_equal(id, 401, "Expected ID 401, got %llu", (unsigned long long)id);
+	found_count++;
+
+	/* Second call should return 0 */
+	err = zms_iter_next(&fixture->fs, &iter, &id, &len, NULL, 0);
+	zassert_equal(err, 0, "zms_iter_next should return 0: %d", err);
+
+	zassert_equal(found_count, 1, "Should only find 1 entry (ID 400 is deleted)");
+}
+
+ZTEST_F(zms, test_zms_iter_invalid_params)
+{
+	int err;
+	struct zms_iter iter;
+	zms_id_t id;
+	size_t len;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	/* Test with NULL fs */
+	err = zms_iter_init(NULL, &iter);
+	zassert_equal(err, -EINVAL, "zms_iter_init should return -EINVAL for NULL fs");
+
+	/* Test with NULL iter */
+	err = zms_iter_init(&fixture->fs, NULL);
+	zassert_equal(err, -EINVAL, "zms_iter_init should return -EINVAL for NULL iter");
+
+	/* Test zms_iter_init_with_config with NULL fs */
+	{
+		struct zms_iter_config config = {
+			.mask_id = (zms_id_t)0xFF,
+			.use_mask = true,
+		};
+
+		err = zms_iter_init_with_config(NULL, &iter, &config);
+	}
+	zassert_equal(err, -EINVAL,
+		      "zms_iter_init_with_config should return -EINVAL for NULL fs");
+
+	/* Test zms_iter_init_with_config with NULL iter */
+	{
+		struct zms_iter_config config = {
+			.mask_id = (zms_id_t)0xFF,
+			.use_mask = true,
+		};
+
+		err = zms_iter_init_with_config(&fixture->fs, NULL, &config);
+	}
+	zassert_equal(err, -EINVAL,
+		      "zms_iter_init_with_config should return -EINVAL for NULL iter");
+
+	/* Test zms_iter_init_with_config with NULL config */
+	err = zms_iter_init_with_config(&fixture->fs, &iter, NULL);
+	zassert_equal(err, -EINVAL,
+		      "zms_iter_init_with_config should return -EINVAL for NULL config");
+
+	/* Test zms_iter_init_with_config with invalid range */
+	{
+		struct zms_iter_config config = {
+			.min_id = (zms_id_t)10,
+			.max_id = (zms_id_t)5,
+			.use_range = true,
+		};
+
+		err = zms_iter_init_with_config(&fixture->fs, &iter, &config);
+	}
+	zassert_equal(err, -EINVAL,
+		      "zms_iter_init_with_config should return -EINVAL for invalid range");
+
+	/* Test zms_iter_init_with_config with missing predicate function */
+	{
+		struct zms_iter_config config = {
+			.use_predicate = true,
+			.predicate_func = NULL,
+		};
+
+		err = zms_iter_init_with_config(&fixture->fs, &iter, &config);
+	}
+	zassert_equal(err, -EINVAL,
+		      "zms_iter_init_with_config should return -EINVAL for missing predicate");
+
+	/* Test iter_next with NULL fs */
+	zms_iter_init(&fixture->fs, &iter);
+	err = zms_iter_next(NULL, &iter, &id, &len, NULL, 0);
+	zassert_equal(err, -EINVAL, "zms_iter_next should return -EINVAL for NULL fs");
+
+	/* Test iter_next with NULL iter */
+	err = zms_iter_next(&fixture->fs, NULL, &id, &len, NULL, 0);
+	zassert_equal(err, -EINVAL, "zms_iter_next should return -EINVAL for NULL iter");
+
+	/* Test iter_next with NULL id */
+	zms_iter_init(&fixture->fs, &iter);
+	err = zms_iter_next(&fixture->fs, &iter, NULL, &len, NULL, 0);
+	zassert_equal(err, -EINVAL, "zms_iter_next should return -EINVAL for NULL id");
+
+	/* Test iter_next with NULL len */
+	zms_iter_init(&fixture->fs, &iter);
+	err = zms_iter_next(&fixture->fs, &iter, &id, NULL, NULL, 0);
+	zassert_equal(err, -EINVAL, "zms_iter_next should return -EINVAL for NULL len");
+}
+
+ZTEST_F(zms, test_zms_iter_next_all_empty_partition)
+{
+	int err;
+	struct zms_iter iter;
+	zms_id_t id;
+	size_t len;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	err = zms_iter_init(&fixture->fs, &iter);
+	zassert_equal(err, 0, "zms_iter_init failed: %d", err);
+
+	/* Should immediately return 0 (no ATEs) */
+	err = zms_iter_next_all(&fixture->fs, &iter, &id, &len, NULL, 0);
+	zassert_equal(err, 0, "zms_iter_next_all should return 0 on empty partition: %d", err);
+}
+
+ZTEST_F(zms, test_zms_iter_next_all_includes_history)
+{
+	int err;
+	struct zms_iter iter;
+	zms_id_t id;
+	size_t len;
+	uint32_t data_v1 = 0x11111111;
+	uint32_t data_v2 = 0x22222222;
+	uint32_t data_v3 = 0x33333333;
+	int count = 0;
+	ssize_t written;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	/* Write same ID three times (creates 3 ATEs for same ID) */
+	written = zms_write(&fixture->fs, 500, &data_v1, sizeof(data_v1));
+	zassert_equal(written, sizeof(data_v1), "zms_write v1 failed: %zd", written);
+
+	written = zms_write(&fixture->fs, 500, &data_v2, sizeof(data_v2));
+	zassert_equal(written, sizeof(data_v2), "zms_write v2 failed: %zd", written);
+
+	written = zms_write(&fixture->fs, 500, &data_v3, sizeof(data_v3));
+	zassert_equal(written, sizeof(data_v3), "zms_write v3 failed: %zd", written);
+
+	/* zms_iter_next should find ID 500 exactly once (latest only) */
+	err = zms_iter_init(&fixture->fs, &iter);
+	zassert_equal(err, 0, "zms_iter_init failed: %d", err);
+
+	while ((err = zms_iter_next(&fixture->fs, &iter, &id, &len, NULL, 0)) == 1) {
+		count++;
+	}
+	zassert_equal(err, 0, "zms_iter_next returned error: %d", err);
+	zassert_equal(count, 1, "zms_iter_next should return 1 unique entry, got %d", count);
+
+	/* zms_iter_next_all should find all 3 historical ATEs */
+	count = 0;
+	err = zms_iter_init(&fixture->fs, &iter);
+	zassert_equal(err, 0, "zms_iter_init failed: %d", err);
+
+	while ((err = zms_iter_next_all(&fixture->fs, &iter, &id, &len, NULL, 0)) == 1) {
+		zassert_equal(id, 500, "expected ID 500, got %llu", (unsigned long long)id);
+		zassert_equal(len, sizeof(uint32_t), "unexpected len: %zu", len);
+		count++;
+	}
+	zassert_equal(err, 0, "zms_iter_next_all returned error: %d", err);
+	zassert_equal(count, 3, "zms_iter_next_all should return all 3 revisions, got %d", count);
+}
+
+ZTEST_F(zms, test_zms_iter_next_all_includes_deleted)
+{
+	int err;
+	struct zms_iter iter;
+	zms_id_t id;
+	size_t len;
+	uint32_t data1 = 0x11111111;
+	uint32_t data2 = 0x22222222;
+	int count_all = 0;
+	int count_unique = 0;
+	int deleted_count = 0;
+	ssize_t written;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	/* Write two entries */
+	written = zms_write(&fixture->fs, 600, &data1, sizeof(data1));
+	zassert_equal(written, sizeof(data1), "zms_write ID 600 failed: %zd", written);
+
+	written = zms_write(&fixture->fs, 601, &data2, sizeof(data2));
+	zassert_equal(written, sizeof(data2), "zms_write ID 601 failed: %zd", written);
+
+	/* Delete ID 600 (writes a delete ATE with len==0) */
+	err = zms_delete(&fixture->fs, 600);
+	zassert_equal(err, 0, "zms_delete failed: %d", err);
+
+	/* zms_iter_next should only return ID 601 */
+	err = zms_iter_init(&fixture->fs, &iter);
+	zassert_equal(err, 0, "zms_iter_init failed: %d", err);
+
+	while ((err = zms_iter_next(&fixture->fs, &iter, &id, &len, NULL, 0)) == 1) {
+		count_unique++;
+		zassert_equal(id, 601, "zms_iter_next returned deleted ID %llu",
+			      (unsigned long long)id);
+	}
+	zassert_equal(err, 0, "zms_iter_next returned error: %d", err);
+	zassert_equal(count_unique, 1, "expected 1 live entry, got %d", count_unique);
+
+	/* zms_iter_next_all should return the delete marker (len==0) for ID 600 as well */
+	err = zms_iter_init(&fixture->fs, &iter);
+	zassert_equal(err, 0, "zms_iter_init failed: %d", err);
+
+	while ((err = zms_iter_next_all(&fixture->fs, &iter, &id, &len, NULL, 0)) == 1) {
+		count_all++;
+		if (len == 0U) {
+			/* This is the delete marker */
+			deleted_count++;
+			zassert_equal(id, 600, "unexpected delete marker for ID %llu",
+				      (unsigned long long)id);
+		}
+	}
+	zassert_equal(err, 0, "zms_iter_next_all returned error: %d", err);
+
+	/* We expect at least: data ATE for 600, delete ATE for 600, data ATE for 601 */
+	zassert_true(count_all >= 3, "expected at least 3 ATEs from _all, got %d", count_all);
+	zassert_equal(deleted_count, 1, "expected 1 delete marker, got %d", deleted_count);
+}
+
+ZTEST_F(zms, test_zms_iter_next_all_mask)
+{
+	int err;
+	struct zms_iter iter;
+	struct zms_iter_config config = {
+		.mask_id = (zms_id_t)0x0F,
+		.use_mask = true,
+	};
+	zms_id_t id;
+	size_t len;
+	uint32_t data_v1 = 0xDEADBEEFU;
+	uint32_t data_v2 = 0xCAFEBABEU;
+	uint32_t data = 0x12345678;
+	int count = 0;
+	ssize_t written;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	/* Write three entries: two match mask 0x0F, one does not */
+	written = zms_write(&fixture->fs, (zms_id_t)0x01, &data_v1, sizeof(data_v1));
+	zassert_equal(written, sizeof(data_v1), "zms_write ID 0x01 failed: %zd", written);
+
+	written = zms_write(&fixture->fs, (zms_id_t)0x03, &data, sizeof(data));
+	zassert_equal(written, sizeof(data), "zms_write ID 0x03 failed: %zd", written);
+
+	written = zms_write(&fixture->fs, (zms_id_t)0x10, &data, sizeof(data));
+	zassert_equal(written, sizeof(data), "zms_write ID 0x10 failed: %zd", written);
+
+	/* Update 0x01 with different data so there are 2 ATEs for it */
+	written = zms_write(&fixture->fs, (zms_id_t)0x01, &data_v2, sizeof(data_v2));
+	zassert_equal(written, sizeof(data_v2), "zms_write ID 0x01 update failed: %zd", written);
+
+	err = zms_iter_init_with_config(&fixture->fs, &iter, &config);
+	zassert_equal(err, 0, "zms_iter_init_with_config failed: %d", err);
+
+	while ((err = zms_iter_next_all(&fixture->fs, &iter, &id, &len, NULL, 0)) == 1) {
+		/* Only IDs whose bits are a subset of 0x0F should appear */
+		zassert_equal((id & (zms_id_t)0x0F), id,
+			      "ID 0x%llx does not match mask 0x0F", (unsigned long long)id);
+		count++;
+	}
+	zassert_equal(err, 0, "zms_iter_next_all returned error: %d", err);
+
+	/* Expect 3: two ATEs for ID 0x01 plus one for ID 0x03; ID 0x10 must be excluded */
+	zassert_equal(count, 3, "expected 3 ATEs with mask 0x0F, got %d", count);
+}
+
+ZTEST_F(zms, test_zms_iter_next_all_mask_and_range)
+{
+	int err;
+	struct zms_iter iter;
+	struct zms_iter_config config = {
+		.mask_id = (zms_id_t)0x0F,
+		.min_id = (zms_id_t)0x01,
+		.max_id = (zms_id_t)0x03,
+		.use_mask = true,
+		.use_range = true,
+	};
+	zms_id_t id;
+	size_t len;
+	uint32_t data = 0x12345678;
+	int count = 0;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0x01, &data, sizeof(data)),
+		      sizeof(data), "zms_write ID 0x01 failed");
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0x03, &data, sizeof(data)),
+		      sizeof(data), "zms_write ID 0x03 failed");
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0x07, &data, sizeof(data)),
+		      sizeof(data), "zms_write ID 0x07 failed");
+	zassert_equal(zms_write(&fixture->fs, (zms_id_t)0x10, &data, sizeof(data)),
+		      sizeof(data), "zms_write ID 0x10 failed");
+
+	err = zms_iter_init_with_config(&fixture->fs, &iter, &config);
+	zassert_equal(err, 0, "zms_iter_init_with_config failed: %d", err);
+
+	while ((err = zms_iter_next_all(&fixture->fs, &iter, &id, &len, NULL, 0)) == 1) {
+		zassert_true(id >= (zms_id_t)0x01 && id <= (zms_id_t)0x03,
+			     "ID 0x%llx not within configured range", (unsigned long long)id);
+		zassert_equal((id & (zms_id_t)0x0F), id,
+		      "ID 0x%llx does not match mask 0x0F", (unsigned long long)id);
+		zassert_equal(len, sizeof(uint32_t), "unexpected len: %zu", len);
+		count++;
+	}
+	zassert_equal(err, 0, "zms_iter_next_all returned error: %d", err);
+	zassert_equal(count, 2, "expected 2 ATEs with mask+range, got %d", count);
+}
+
+ZTEST_F(zms, test_zms_iter_next_all_invalid_params)
+{
+	int err;
+	struct zms_iter iter;
+	zms_id_t id;
+	size_t len;
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	zms_iter_init(&fixture->fs, &iter);
+
+	/* NULL fs */
+	err = zms_iter_next_all(NULL, &iter, &id, &len, NULL, 0);
+	zassert_equal(err, -EINVAL, "zms_iter_next_all should return -EINVAL for NULL fs");
+
+	/* NULL iter */
+	err = zms_iter_next_all(&fixture->fs, NULL, &id, &len, NULL, 0);
+	zassert_equal(err, -EINVAL, "zms_iter_next_all should return -EINVAL for NULL iter");
+
+	/* NULL id */
+	zms_iter_init(&fixture->fs, &iter);
+	err = zms_iter_next_all(&fixture->fs, &iter, NULL, &len, NULL, 0);
+	zassert_equal(err, -EINVAL, "zms_iter_next_all should return -EINVAL for NULL id");
+
+	/* NULL len */
+	zms_iter_init(&fixture->fs, &iter);
+	err = zms_iter_next_all(&fixture->fs, &iter, &id, NULL, NULL, 0);
+	zassert_equal(err, -EINVAL, "zms_iter_next_all should return -EINVAL for NULL len");
+}
+
+/* When the data fits inside the ATE and the caller provides a buffer, the
+ * iterator copies that data into it.
+ */
+ZTEST_F(zms, test_zms_iter_next_data_in_ate)
+{
+	int err;
+	struct zms_iter iter;
+	zms_id_t id;
+	size_t len;
+	uint8_t wr_data[ZMS_DATA_IN_ATE_SIZE];
+	uint8_t rd_data[ZMS_DATA_IN_ATE_SIZE];
+	ssize_t written;
+
+	for (size_t i = 0; i < sizeof(wr_data); i++) {
+		wr_data[i] = (uint8_t)(0xA0 + i);
+	}
+	memset(rd_data, 0, sizeof(rd_data));
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	/* Data fits inside the ATE (len <= ZMS_DATA_IN_ATE_SIZE) */
+	written = zms_write(&fixture->fs, 700, wr_data, sizeof(wr_data));
+	zassert_equal(written, sizeof(wr_data), "zms_write failed: %zd", written);
+
+	err = zms_iter_init(&fixture->fs, &iter);
+	zassert_equal(err, 0, "zms_iter_init failed: %d", err);
+
+	/* Iterator returns the entry and copies the in-ATE data into the buffer */
+	err = zms_iter_next(&fixture->fs, &iter, &id, &len, rd_data, sizeof(rd_data));
+	zassert_equal(err, 1, "zms_iter_next should find entry: %d", err);
+	zassert_equal(id, 700, "ID mismatch: got %llu", (unsigned long long)id);
+	zassert_equal(len, sizeof(wr_data), "len mismatch: got %zu", len);
+	zassert_mem_equal(rd_data, wr_data, sizeof(wr_data),
+			  "iterator did not copy in-ATE data correctly");
+}
+
+/* Data that is too large to be stored inside the ATE is not copied by the
+ * iterator; the buffer is left untouched and the payload is fetched via
+ * zms_read().
+ */
+ZTEST_F(zms, test_zms_iter_next_data_larger_than_ate)
+{
+	int err;
+	struct zms_iter iter;
+	zms_id_t id;
+	size_t len;
+	uint8_t wr_data[ZMS_DATA_IN_ATE_SIZE + 16];
+	uint8_t rd_data[sizeof(wr_data)];
+	uint8_t sentinel[sizeof(wr_data)];
+	ssize_t ret;
+
+	for (size_t i = 0; i < sizeof(wr_data); i++) {
+		wr_data[i] = (uint8_t)(0x10 + i);
+	}
+	/* Prefill the iterator buffer with a sentinel to detect any writes */
+	memset(rd_data, 0xEE, sizeof(rd_data));
+	memset(sentinel, 0xEE, sizeof(sentinel));
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	/* Data too large to be stored inside the ATE */
+	ret = zms_write(&fixture->fs, 701, wr_data, sizeof(wr_data));
+	zassert_equal(ret, sizeof(wr_data), "zms_write failed: %zd", ret);
+
+	err = zms_iter_init(&fixture->fs, &iter);
+	zassert_equal(err, 0, "zms_iter_init failed: %d", err);
+
+	err = zms_iter_next(&fixture->fs, &iter, &id, &len, rd_data, sizeof(rd_data));
+	zassert_equal(err, 1, "zms_iter_next should find entry: %d", err);
+	zassert_equal(id, 701, "ID mismatch: got %llu", (unsigned long long)id);
+	zassert_equal(len, sizeof(wr_data), "len mismatch: got %zu", len);
+
+	/* Buffer must be left untouched: data is not stored inside the ATE */
+	zassert_mem_equal(rd_data, sentinel, sizeof(rd_data),
+			  "iterator must not copy data that is not stored inside the ATE");
+
+	/* The payload can still be retrieved with zms_read() */
+	ret = zms_read(&fixture->fs, 701, rd_data, sizeof(rd_data));
+	zassert_equal(ret, sizeof(wr_data), "zms_read failed: %zd", ret);
+	zassert_mem_equal(rd_data, wr_data, sizeof(wr_data), "zms_read data mismatch");
+}
+
+/* A buffer smaller than the entry only receives data_len bytes; the iterator
+ * never writes past the caller-provided length.
+ */
+ZTEST_F(zms, test_zms_iter_next_data_truncated)
+{
+	int err;
+	struct zms_iter iter;
+	zms_id_t id;
+	size_t len;
+	uint8_t wr_data[ZMS_DATA_IN_ATE_SIZE];
+	uint8_t rd_data[ZMS_DATA_IN_ATE_SIZE];
+	const size_t small = 1;
+	ssize_t written;
+
+	for (size_t i = 0; i < sizeof(wr_data); i++) {
+		wr_data[i] = (uint8_t)(0x55 + i);
+	}
+	memset(rd_data, 0xEE, sizeof(rd_data));
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	written = zms_write(&fixture->fs, 702, wr_data, sizeof(wr_data));
+	zassert_equal(written, sizeof(wr_data), "zms_write failed: %zd", written);
+
+	err = zms_iter_init(&fixture->fs, &iter);
+	zassert_equal(err, 0, "zms_iter_init failed: %d", err);
+
+	/* Provide a buffer smaller than the entry: only 'small' bytes are copied */
+	err = zms_iter_next(&fixture->fs, &iter, &id, &len, rd_data, small);
+	zassert_equal(err, 1, "zms_iter_next should find entry: %d", err);
+	zassert_equal(len, sizeof(wr_data), "len should be full data length: got %zu", len);
+
+	/* Only the first 'small' bytes are copied; the rest keeps the sentinel */
+	zassert_mem_equal(rd_data, wr_data, small, "truncated copy mismatch");
+	for (size_t i = small; i < sizeof(rd_data); i++) {
+		zassert_equal(rd_data[i], 0xEE, "iterator wrote past data_len at index %zu", i);
+	}
+}
+
+/* zms_iter_next_all() copies in-ATE data for live entries but leaves the buffer
+ * untouched for delete markers (len == 0).
+ */
+ZTEST_F(zms, test_zms_iter_next_all_data_in_ate)
+{
+	int err;
+	struct zms_iter iter;
+	zms_id_t id;
+	size_t len;
+	uint8_t wr_data[ZMS_DATA_IN_ATE_SIZE];
+	uint8_t rd_data[ZMS_DATA_IN_ATE_SIZE];
+	uint8_t sentinel[ZMS_DATA_IN_ATE_SIZE];
+	ssize_t written;
+	bool saw_data = false;
+	bool saw_delete = false;
+
+	for (size_t i = 0; i < sizeof(wr_data); i++) {
+		wr_data[i] = (uint8_t)(0x33 + i);
+	}
+	memset(sentinel, 0xEE, sizeof(sentinel));
+
+	err = zms_mount(&fixture->fs);
+	zassert_true(err == 0, "zms_mount call failure: %d", err);
+
+	/* Write a small entry then delete it: creates a data ATE + a delete marker */
+	written = zms_write(&fixture->fs, 800, wr_data, sizeof(wr_data));
+	zassert_equal(written, sizeof(wr_data), "zms_write failed: %zd", written);
+	err = zms_delete(&fixture->fs, 800);
+	zassert_equal(err, 0, "zms_delete failed: %d", err);
+
+	err = zms_iter_init(&fixture->fs, &iter);
+	zassert_equal(err, 0, "zms_iter_init failed: %d", err);
+
+	while (1) {
+		memset(rd_data, 0xEE, sizeof(rd_data));
+		err = zms_iter_next_all(&fixture->fs, &iter, &id, &len, rd_data, sizeof(rd_data));
+		if (err == 0) {
+			break;
+		}
+		zassert_equal(err, 1, "zms_iter_next_all returned error: %d", err);
+		zassert_equal(id, 800, "unexpected ID %llu", (unsigned long long)id);
+
+		if (len == 0) {
+			/* Delete marker: buffer must stay untouched */
+			saw_delete = true;
+			zassert_mem_equal(rd_data, sentinel, sizeof(rd_data),
+					  "buffer modified for delete marker");
+		} else {
+			/* Live in-ATE entry: data must be copied */
+			saw_data = true;
+			zassert_equal(len, sizeof(wr_data), "len mismatch: %zu", len);
+			zassert_mem_equal(rd_data, wr_data, sizeof(wr_data),
+					  "in-ATE data not copied by zms_iter_next_all");
+		}
+	}
+
+	zassert_true(saw_data, "did not encounter the live in-ATE entry");
+	zassert_true(saw_delete, "did not encounter the delete marker");
 }

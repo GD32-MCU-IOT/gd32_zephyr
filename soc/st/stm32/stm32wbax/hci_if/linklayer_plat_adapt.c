@@ -17,13 +17,7 @@
 #define LOG_LEVEL CONFIG_SOC_LOG_LEVEL
 LOG_MODULE_REGISTER(linklayer_plat_adapt);
 
-#if defined(CONFIG_BT_STM32WBA)
-#define RADIO_NODE DT_NODELABEL(bt_hci_wba)
-#elif defined(CONFIG_IEEE802154_STM32WBA)
-#define RADIO_NODE DT_NODELABEL(ieee802154)
-#endif
-
-#if DT_NODE_HAS_STATUS_OKAY(RADIO_NODE)
+#define RADIO_NODE DT_INST(0, st_stm32wba_radio)
 #define STM32WBA_RADIO_IRQ_NUM DT_IRQ_BY_NAME(RADIO_NODE, radio, irq)
 #define STM32WBA_RADIO_INTR_PRIO_HIGH DT_IRQ_BY_NAME(RADIO_NODE, radio, priority)
 #if DT_IRQ_HAS_NAME(RADIO_NODE, radio_sw_low)
@@ -31,7 +25,6 @@ LOG_MODULE_REGISTER(linklayer_plat_adapt);
 #define STM32WBA_RADIO_SW_LOW_INTR_PRIO DT_IRQ_BY_NAME(RADIO_NODE, radio_sw_low, priority)
 #else
 #error "Radio SW low interrupt is not defined in DTS"
-#endif
 #endif
 
 #define STM32WBA_RADIO_INTR_PRIO_HIGH_Z (STM32WBA_RADIO_INTR_PRIO_HIGH + _IRQ_PRIO_OFFSET)
@@ -46,8 +39,6 @@ typedef void (*radio_isr_cb_t) (void);
 radio_isr_cb_t radio_callback;
 radio_isr_cb_t low_isr_callback;
 
-extern const struct device *rng_dev;
-
 /* Radio critical sections */
 volatile int32_t prio_high_isr_counter;
 volatile int32_t prio_low_isr_counter;
@@ -59,6 +50,9 @@ static uint32_t primask_bit;
 /* Radio SW low ISR global variable */
 volatile uint8_t radio_sw_low_isr_is_running_high_prio;
 
+/* get_rng_device() is implemented in sys_wireless_plat.c */
+extern const struct device *get_rng_device(void);
+
 void LINKLAYER_PLAT_DelayUs(uint32_t delay)
 {
 	k_busy_wait(delay);
@@ -67,6 +61,7 @@ void LINKLAYER_PLAT_DelayUs(uint32_t delay)
 void LINKLAYER_PLAT_GetRNG(uint8_t *ptr_rnd, uint32_t len)
 {
 	int ret;
+	const struct device *rng_dev = get_rng_device();
 
 	/* Read 32-bit random values from HW driver */
 	ret = entropy_get_entropy_isr(rng_dev, (char *)ptr_rnd, len, 0);
@@ -86,7 +81,7 @@ void LINKLAYER_PLAT_SetupSwLowIT(void (*intr_cb)())
 	low_isr_callback = intr_cb;
 }
 
-void radio_high_prio_isr(void)
+ISR_DIRECT_DECLARE(radio_high_prio_isr)
 {
 	radio_callback();
 
@@ -95,9 +90,11 @@ void radio_high_prio_isr(void)
 	__ISB();
 
 	ISR_DIRECT_PM();
+
+	return 1;
 }
 
-void radio_low_prio_isr(void)
+ISR_DIRECT_DECLARE(radio_low_prio_isr)
 {
 	irq_disable(STM32WBA_RADIO_SW_LOW_IRQ_NUM);
 
@@ -113,36 +110,19 @@ void radio_low_prio_isr(void)
 	irq_enable(STM32WBA_RADIO_SW_LOW_IRQ_NUM);
 
 	ISR_DIRECT_PM();
+
+	return 1;
 }
 
-
-void link_layer_register_isr(bool force)
+void link_layer_register_isr(void)
 {
-	static bool is_isr_registered;
-
-	if (!force && is_isr_registered) {
-		return;
-	}
-	is_isr_registered = true;
-
-	ARM_IRQ_DIRECT_DYNAMIC_CONNECT(STM32WBA_RADIO_IRQ_NUM, 0, 0, reschedule);
-
-	/* Ensure the IRQ is disabled before enabling it at run time */
 	irq_disable(STM32WBA_RADIO_IRQ_NUM);
-
-	irq_connect_dynamic(STM32WBA_RADIO_IRQ_NUM, STM32WBA_RADIO_INTR_PRIO_HIGH_Z,
-			    (void (*)(const void *))radio_high_prio_isr, NULL, 0);
-
-	irq_enable(STM32WBA_RADIO_IRQ_NUM);
-
-	ARM_IRQ_DIRECT_DYNAMIC_CONNECT(STM32WBA_RADIO_SW_LOW_IRQ_NUM, 0, 0, reschedule);
-
-	/* Ensure the IRQ is disabled before enabling it at run time */
 	irq_disable(STM32WBA_RADIO_SW_LOW_IRQ_NUM);
-
-	irq_connect_dynamic(STM32WBA_RADIO_SW_LOW_IRQ_NUM, STM32WBA_RADIO_SW_LOW_INTR_PRIO,
-			    (void (*)(const void *))radio_low_prio_isr, NULL, 0);
-
+	IRQ_DIRECT_CONNECT(STM32WBA_RADIO_IRQ_NUM, STM32WBA_RADIO_INTR_PRIO_HIGH_Z,
+			   radio_high_prio_isr, 0);
+	IRQ_DIRECT_CONNECT(STM32WBA_RADIO_SW_LOW_IRQ_NUM, STM32WBA_RADIO_SW_LOW_INTR_PRIO,
+			   radio_low_prio_isr, 0);
+	irq_enable(STM32WBA_RADIO_IRQ_NUM);
 	irq_enable(STM32WBA_RADIO_SW_LOW_IRQ_NUM);
 }
 

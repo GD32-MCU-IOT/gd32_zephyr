@@ -45,6 +45,30 @@ config OPENTHREAD_SOURCES
 
 endchoice
 
+config OPENTHREAD_RADIO_VENDOR_IMPLEMENTATION
+	bool "Select vendor radio implementation"
+	depends on !NET_L2_OPENTHREAD
+	help
+	  Use a vendor-specific radio platform abstraction layer instead of the
+	  default Zephyr radio.c implementation. When enabled, the build system
+	  will compile the source file specified by
+	  OPENTHREAD_RADIO_VENDOR_IMPLEMENTATION_FILE in place of the standard
+	  OpenThread radio driver, allowing vendors to provide custom PHY-layer
+	  integration.
+
+config OPENTHREAD_RADIO_VENDOR_IMPLEMENTATION_FILE
+	string "Source file containing vendor-specific radio.c implementation"
+	default ""
+	depends on OPENTHREAD_RADIO_VENDOR_IMPLEMENTATION
+	help
+	  Name of the source file providing the vendor-specific OpenThread radio
+	  platform abstraction. This file must be placed in the
+	  modules/openthread/platform/vendor/ directory and implement the
+	  OpenThread radio API (otPlatRadio* plus platformRadioInit and
+	  platformRadioProcess functions).
+	  It will be compiled instead of the default radio.c driver
+	  during the build.
+
 config OPENTHREAD_MANUAL_START
 	bool "Start OpenThread stack manually"
 	help
@@ -171,7 +195,7 @@ config OPENTHREAD_CRYPTO_PSA
 	bool "PSA Crypto API"
 	default y
 	select PSA_CRYPTO
-	select OPENTHREAD_PLATFORM_KEY_REF if !OPENTHREAD_COPROCESSOR_RCP
+	select OPENTHREAD_PLATFORM_KEY_REF
 	imply OPENTHREAD_PLATFORM_KEYS_EXPORTABLE_ENABLE
 	help
 	  Use PSA Crypto API as backend for cryptographic operations instead
@@ -182,7 +206,8 @@ if OPENTHREAD_SECURITY_DEFAULT_CONFIG
 config OPENTHREAD_CRYPTO_PSA_CONFIG
 	bool
 	default y
-	imply SECURE_STORAGE if !BUILD_WITH_TFM
+	imply SECURE_STORAGE if !OPENTHREAD_COPROCESSOR_RCP && \
+				!BUILD_WITH_TFM
 	select PSA_WANT_KEY_TYPE_AES
 	select PSA_WANT_ALG_ECB_NO_PADDING
 	select PSA_WANT_KEY_TYPE_HMAC
@@ -214,7 +239,6 @@ config OPENTHREAD_MBEDTLS_TLS_CONFIG
 	bool
 	default y
 	select MBEDTLS
-	select MBEDTLS_ENABLE_HEAP
 	select MBEDTLS_MD_C
 	select MBEDTLS_ASN1_PARSE_C
 	select MBEDTLS_SSL_PROTO_TLS1_2 if OPENTHREAD_COMMISSIONER_JOINER
@@ -225,6 +249,7 @@ config OPENTHREAD_MBEDTLS_TLS_CONFIG
 	select MBEDTLS_PK_WRITE_C if OPENTHREAD_ECDSA
 	select MBEDTLS_ECP_NIST_OPTIM if OPENTHREAD_COMMISSIONER_JOINER || \
 					 OPENTHREAD_ECDSA
+	imply MBEDTLS_ENABLE_HEAP
 	help
 	  TLS configuration of Mbed TLS.
 
@@ -232,7 +257,7 @@ endif # OPENTHREAD_SECURITY_DEFAULT_CONFIG
 
 config OPENTHREAD_MBEDTLS_LIB_NAME
 	string "mbedtls lib name"
-	default "mbedTLS"
+	default "mbedtls_iface"
 	help
 	  This option allows to specify one or more mbedtls library files to be
 	  linked with OpenThread. Separate multiple values with space " ".
@@ -240,8 +265,7 @@ config OPENTHREAD_MBEDTLS_LIB_NAME
 config OPENTHREAD_COPROCESSOR
 	bool "OpenThread Co-Processor"
 	select OPENTHREAD_MANUAL_START
-	select RING_BUFFER
-	select UART_INTERRUPT_DRIVEN
+	select UART_INTERRUPT_DRIVEN if !OPENTHREAD_COPROCESSOR_UART_ASYNC
 	help
 	  Enable Co-Processor in OpenThread stack.
 
@@ -409,6 +433,8 @@ config OPENTHREAD_PLATFORM_CARRIER_FUNCTIONS
 config OPENTHREAD_PLATFORM_USEC_TIMER
 	bool
 	default y if (OPENTHREAD_CSL_RECEIVER && !OPENTHREAD_THREAD_VERSION_1_1) || OPENTHREAD_WAKEUP_END_DEVICE
+	default y if (OPENTHREAD_COPROCESSOR_RCP || OPENTHREAD_RAW) && \
+		!OPENTHREAD_THREAD_VERSION_1_1
 	help
 	  Enable microsecond backoff timer implemented in platform.
 
@@ -426,7 +452,7 @@ menu "OpenThread Border Router"
 
 config OPENTHREAD_ZEPHYR_BORDER_ROUTER
 	bool "Adds support for Border Router functionality"
-	select NET_ROUTING
+	select NET_IPV6_FORWARDING
 	help
 	  Enable support for Border Router using Openthread's implementation.
 
@@ -512,6 +538,17 @@ config OPENTHREAD_ZEPHYR_BORDER_ROUTER_IPV4
 	depends on NET_IPV4 && NET_UDP
 	help
 	  This configuration enables IPV4 communication.
+
+config OPENTHREAD_ZEPHYR_BORDER_ROUTER_MDNS_AUTO_NAMING
+	bool "Automatically generate and register the OpenThread mDNS hostname"
+	default y
+	help
+	  When enabled, the OpenThread Border Router automatically generates
+	  and registers a local mDNS hostname on behalf of the application.
+	  Disable this option when the mDNS hostname lifecycle is managed
+	  externally by the application layer (e.g., Matter applications
+	  that assign a device-specific hostname during the commissioning
+	  process).
 
 config OPENTHREAD_ZEPHYR_BORDER_ROUTER_NAT64_TRANSLATOR
 	bool "Border Router NAT64 translator"

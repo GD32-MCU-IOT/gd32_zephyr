@@ -16,7 +16,7 @@
  * @brief Interfaces for LoRa transceivers.
  * @defgroup lora_interface LoRa
  * @since 2.2
- * @version 0.8.0
+ * @version 0.9.0
  * @ingroup io_interfaces
  * @{
  */
@@ -129,6 +129,97 @@ enum lora_cad_mode {
 	LORA_CAD_MODE_LBT,
 };
 
+/** @brief Gaussian filter applied to the GFSK transmit pulse */
+enum lora_gfsk_pulse_shape {
+	/** No filtering */
+	LORA_GFSK_PULSE_SHAPE_NONE,
+	/** Gaussian, BT = 0.3 */
+	LORA_GFSK_PULSE_SHAPE_BT_0_3,
+	/** Gaussian, BT = 0.5 */
+	LORA_GFSK_PULSE_SHAPE_BT_0_5,
+	/** Gaussian, BT = 0.7 */
+	LORA_GFSK_PULSE_SHAPE_BT_0_7,
+	/** Gaussian, BT = 1.0 */
+	LORA_GFSK_PULSE_SHAPE_BT_1_0,
+};
+
+/** Longest sync word the GFSK modem will match on, in bytes */
+#define LORA_GFSK_SYNC_WORD_MAX 8
+
+/**
+ * Longest preamble the GFSK modem will transmit, in bytes.
+ *
+ * A radio counts the preamble in bits over 16 bits, so a byte count past
+ * this one does not fit.
+ */
+#define LORA_GFSK_PREAMBLE_MAX (UINT16_MAX / BITS_PER_BYTE)
+
+/**
+ * @struct lora_modem_config_gfsk
+ * Structure containing the configuration of a GFSK modem
+ */
+struct lora_modem_config_gfsk {
+	/** Frequency in Hz to use for transceiving */
+	uint32_t frequency;
+
+	/** Bit rate in bits per second */
+	uint32_t bitrate;
+
+	/** Transmit frequency deviation in Hz */
+	uint32_t freq_deviation;
+
+	/**
+	 * Receive bandwidth in Hz, measured across both sidebands.
+	 *
+	 * Radio datasheets state their channel filters this way, so a value
+	 * copied from one needs no conversion. A regulation that states a
+	 * single-sideband figure does: it is half of this.
+	 *
+	 * A radio offers a fixed set of filters, so the driver takes the
+	 * narrowest one that is at least this wide, and refuses the
+	 * configuration when it has none wide enough.
+	 */
+	uint32_t bandwidth;
+
+	/** Pulse shaping filter */
+	enum lora_gfsk_pulse_shape pulse_shape;
+
+	/** Sync word to transmit and to match on */
+	uint8_t sync_word[LORA_GFSK_SYNC_WORD_MAX];
+
+	/** Sync word length in bytes; 0 leaves the sync word out */
+	uint8_t sync_word_len;
+
+	/** Length of the preamble in bytes, at most @ref LORA_GFSK_PREAMBLE_MAX */
+	uint16_t preamble_len;
+
+	/** TX-power in dBm to use for transmission */
+	int8_t tx_power;
+
+	/** Set to true for transmission, false for receiving */
+	bool tx;
+
+	/** Whiten the payload to keep the transmitted spectrum flat */
+	bool whitening;
+
+	/**
+	 * Send and expect a fixed payload length rather than a length byte
+	 * ahead of the payload
+	 */
+	bool fixed_len;
+
+	/**
+	 * Payload length in bytes, used only when @ref fixed_len is set.
+	 *
+	 * The frame carries no length byte, so the radio clocks out exactly
+	 * this many bytes and a transmission of any other length is refused.
+	 */
+	uint8_t payload_len;
+
+	/** Set to true to disable the CRC-16-CCITT over the payload */
+	bool packet_crc_disable;
+};
+
 /**
  * @struct lora_modem_config
  * Structure containing the configuration of a LoRa modem
@@ -151,6 +242,13 @@ struct lora_modem_config {
 
 	/** TX-power in dBm to use for transmission */
 	int8_t tx_power;
+
+	/**
+	 * Override 'public_network' with an explicit sync word.
+	 * Not valid for the legacy loramac-node backend.
+	 * Must be a value other than 0x00.
+	 */
+	uint8_t sync_word;
 
 	/** Set to true for transmission, false for receiving */
 	bool tx;
@@ -201,9 +299,9 @@ struct lora_modem_config {
 };
 
 /**
- * @cond INTERNAL_HIDDEN
- *
- * For internal driver use only, skip these in public documentation.
+ * @def_driverbackendgroup{LoRa,lora_interface}
+ * @ingroup lora_interface
+ * @{
  */
 
 /**
@@ -231,6 +329,14 @@ typedef void (*lora_cad_cb)(const struct device *dev, bool activity_detected,
  */
 typedef int (*lora_api_config)(const struct device *dev,
 			       const struct lora_modem_config *config);
+
+/**
+ * @brief Callback API for configuring the GFSK modem
+ *
+ * @see lora_config_gfsk() for argument descriptions.
+ */
+typedef int (*lora_api_config_gfsk)(const struct device *dev,
+				    const struct lora_modem_config_gfsk *config);
 
 /**
  * @brief Callback API for querying packet airtime
@@ -270,6 +376,7 @@ typedef int (*lora_api_recv)(const struct device *dev, uint8_t *data,
  *
  * @param dev Modem to receive data on.
  * @param cb Callback to run on receiving data.
+ * @param user_data User data passed to callback
  */
 typedef int (*lora_api_recv_async)(const struct device *dev, lora_recv_cb cb,
 			     void *user_data);
@@ -290,6 +397,26 @@ typedef int (*lora_api_cad_async)(const struct device *dev, lora_cad_cb cb,
 				  void *user_data);
 
 /**
+ * @brief Callback API for reading the instantaneous RSSI
+ *
+ * @see lora_rssi() for argument descriptions.
+ */
+typedef int (*lora_api_rssi)(const struct device *dev, int16_t *rssi);
+
+/**
+ * @typedef lora_api_recv_duty_cycle()
+ * @brief Callback API for blocking receive with duty cycling
+ *
+ * @see lora_recv_duty_cycle() for argument descriptions.
+ */
+typedef int (*lora_api_recv_duty_cycle)(const struct device *dev,
+					k_timeout_t rx_period,
+					k_timeout_t sleep_period,
+					uint8_t *data, uint8_t size,
+					k_timeout_t timeout,
+					int16_t *rssi, int8_t *snr);
+
+/**
  * @typedef lora_api_recv_duty_cycle_async()
  * @brief Callback API for receive duty cycling (wake-on-radio)
  *
@@ -308,23 +435,44 @@ typedef int (*lora_api_recv_duty_cycle_async)(const struct device *dev,
 typedef int (*lora_api_test_cw)(const struct device *dev, uint32_t frequency,
 				int8_t tx_power, uint16_t duration);
 
+/**
+ * @driver_ops{LoRa}
+ */
 __subsystem struct lora_driver_api {
+	/** @driver_ops_mandatory @copybrief lora_config */
 	lora_api_config config;
+	/** @driver_ops_optional @copybrief lora_config_gfsk */
+	lora_api_config_gfsk config_gfsk;
+	/** @driver_ops_mandatory @copybrief lora_airtime */
 	lora_api_airtime airtime;
+	/** @driver_ops_mandatory @copybrief lora_send */
 	lora_api_send send;
+	/** @driver_ops_mandatory @copybrief lora_send_async */
 	lora_api_send_async send_async;
+	/** @driver_ops_mandatory @copybrief lora_recv */
 	lora_api_recv recv;
+	/** @driver_ops_mandatory @copybrief lora_recv_async */
 	lora_api_recv_async recv_async;
+	/** @driver_ops_optional @copybrief lora_cad */
 	lora_api_cad cad;
+	/** @driver_ops_optional @copybrief lora_cad_async */
 	lora_api_cad_async cad_async;
+	/** @driver_ops_optional @copybrief lora_rssi */
+	lora_api_rssi rssi;
+	/** @driver_ops_optional @copybrief lora_recv_duty_cycle_async */
 	lora_api_recv_duty_cycle_async recv_duty_cycle_async;
+	/** @driver_ops_optional @copybrief lora_recv_duty_cycle */
+	lora_api_recv_duty_cycle recv_duty_cycle;
+	/** @driver_ops_optional @copybrief lora_test_cw */
 	lora_api_test_cw test_cw;
 };
 
-/** @endcond */
+/** @} */
 
 /**
  * @brief Configure the LoRa modem
+ *
+ * LoRa configuration overrides any previous GFSK configuration from @ref lora_config_gfsk.
  *
  * @param dev     LoRa device
  * @param config  Data structure containing the intended configuration for the
@@ -335,6 +483,29 @@ static inline int lora_config(const struct device *dev,
 			      const struct lora_modem_config *config)
 {
 	return DEVICE_API_GET(lora, dev)->config(dev, config);
+}
+
+/**
+ * @brief Configure the GFSK modem
+ *
+ * GFSK configuration overrides any previous LoRa configuration from @ref lora_config.
+ *
+ * @param dev     LoRa device
+ * @param config  Data structure containing the intended configuration for the
+		  modem
+ * @return 0 on success, -ENOSYS if the driver has no GFSK modem, negative on
+ *	   error
+ */
+static inline int lora_config_gfsk(const struct device *dev,
+				   const struct lora_modem_config_gfsk *config)
+{
+	const struct lora_driver_api *api = DEVICE_API_GET(lora, dev);
+
+	if (api->config_gfsk == NULL) {
+		return -ENOSYS;
+	}
+
+	return api->config_gfsk(dev, config);
 }
 
 /**
@@ -487,6 +658,98 @@ static inline int lora_cad_async(const struct device *dev, lora_cad_cb cb,
 	}
 
 	return api->cad_async(dev, cb, user_data);
+}
+
+/**
+ * @brief Read the instantaneous RSSI of the current channel
+ *
+ * Samples the receiver's signal strength once, at the bandwidth configured by
+ * @ref lora_config.
+ *
+ * The radio must already be receiving, set up by @ref lora_recv_async. The
+ * value read outside of receive mode is undefined; the driver does not detect
+ * this.
+ *
+ * @param dev  LoRa device
+ * @param rssi Sampled level in dBm
+ * @return 0 on success
+ * @return -EBUSY if the modem is in use
+ * @return -ENOSYS if the operation is not supported by the driver
+ * @return negative on other errors
+ */
+static inline int lora_rssi(const struct device *dev, int16_t *rssi)
+{
+	const struct lora_driver_api *api = DEVICE_API_GET(lora, dev);
+
+	if (api->rssi == NULL) {
+		return -ENOSYS;
+	}
+
+	return api->rssi(dev, rssi);
+}
+
+/**
+ * @brief Perform energy-detection carrier sense
+ *
+ * Puts the radio into receive mode and samples the RSSI repeatedly for
+ * @p duration. The channel is reported busy as soon as one sample reaches
+ * @p rssi_threshold, and clear if the window elapses without that happening.
+ *
+ * Unlike @ref lora_cad this reacts to any energy on the channel, not only to
+ * a LoRa preamble. Sensing happens at the bandwidth the modem was last set
+ * to, by @ref lora_config or @ref lora_config_gfsk.
+ *
+ * @note This is a blocking call.
+ *
+ * @param dev            LoRa device
+ * @param rssi_threshold Level in dBm at or above which the channel is busy
+ * @param duration       Carrier sense window, neither K_NO_WAIT nor K_FOREVER
+ * @return 0 if the channel is clear
+ * @return 1 if the channel is busy
+ * @return -EINVAL if @p duration is K_NO_WAIT or K_FOREVER
+ * @return -EBUSY if the modem is in use
+ * @return -ENOSYS if the driver supports neither RSSI nor asynchronous receive
+ * @return negative on other errors
+ */
+int lora_energy_detect(const struct device *dev, int16_t rssi_threshold, k_timeout_t duration);
+
+/**
+ * @brief Receive data using duty cycling (wake-on-radio)
+ *
+ * The radio autonomously alternates between sleep and listening for
+ * a LoRa preamble. Blocks until a valid packet is received or the
+ * operation times out, then stops the duty cycle.
+ *
+ * @note This is a blocking call.
+ *
+ * The transmitter must use a preamble longer than
+ * (@p sleep_period + @p rx_period) to guarantee detection.
+ *
+ * @param dev           LoRa device
+ * @param rx_period     Listen window duration
+ * @param sleep_period  Sleep duration between listen windows
+ * @param data          Buffer to hold received data
+ * @param size          Size of the buffer. Max 255.
+ * @param timeout       Duration to wait for a packet
+ * @param rssi          RSSI of received data
+ * @param snr           SNR of received data
+ * @return Length of the data received on success, negative on error
+ */
+static inline int lora_recv_duty_cycle(const struct device *dev,
+				       k_timeout_t rx_period,
+				       k_timeout_t sleep_period,
+				       uint8_t *data, uint8_t size,
+				       k_timeout_t timeout,
+				       int16_t *rssi, int8_t *snr)
+{
+	const struct lora_driver_api *api = DEVICE_API_GET(lora, dev);
+
+	if (api->recv_duty_cycle == NULL) {
+		return -ENOSYS;
+	}
+
+	return api->recv_duty_cycle(dev, rx_period, sleep_period,
+				    data, size, timeout, rssi, snr);
 }
 
 /**

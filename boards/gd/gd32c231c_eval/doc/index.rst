@@ -1,7 +1,4 @@
-.. _gd32c231c_eval:
-
-GD32C231C-EVAL
-##############
+.. zephyr:board:: gd32c231c_eval
 
 Overview
 ********
@@ -25,8 +22,13 @@ Hardware
 
 - MCU: GD32C231C8T6
 - Crystal: 8MHz external crystal for HXTAL
-- LED: User LED connected to PA5
+- LED: 4 user LEDs (LED1..LED4)
 - Debug: SWD interface
+
+Supported Features
+==================
+
+.. zephyr:board-supported-hw::
 
 Connections and IOs
 ===================
@@ -34,7 +36,10 @@ Connections and IOs
 LED
 ---
 
-- LED0 (User) = PA5
+- LED1 = PA15
+- LED2 = PD1
+- LED3 = PD3
+- LED4 = PB4
 
 UART
 ----
@@ -45,29 +50,76 @@ UART
 Programming and Debugging
 *************************
 
+.. zephyr:board-supported-runners::
+
+The GD32C231C-EVAL board includes an onboard GD-Link programmer/debugger
+with a CMSIS-DAP SWD interface over USB. The recommended flashing tool is
+**GD-Link Utility Programmer**, the official GigaDevice utility. OpenOCD and J-Link
+are also supported.
+
 Flashing
 ========
 
-The GD32C231C-EVAL board can be flashed using OpenOCD or J-Link.
+Using GD-Link Utility Programmer
+--------------------------------
 
-Using OpenOCD:
+`GD-Link Utility Programmer`_ is GigaDevice's official download tool for GD-Link
+hardware. It supports SWD programming and ISP download.
 
-.. code-block:: console
+#. Download and install GD-Link Utility Programmer from the
+   `GigaDevice download center`_.
 
-   west flash
+#. Build the sample application:
 
-Using J-Link:
+   .. code-block:: console
 
-.. code-block:: console
+      west build -b gd32c231c_eval samples/hello_world
 
-   west flash -r jlink
+#. Connect the board to the PC via the USB port (GD-Link interface).
+
+#. Open GD-Link Utility Programmer, select target device **GD32C231C8T6**, load
+   ``build/zephyr/zephyr.hex``, and click **Download**.
+
+Using OpenOCD
+-------------
+
+OpenOCD can be used with the onboard GD-Link CMSIS-DAP interface or an
+external SWD probe:
+
+.. zephyr-app-commands::
+   :zephyr-app: samples/hello_world
+   :board: gd32c231c_eval
+   :goals: flash
+   :compact:
+
+Using J-Link
+------------
+
+.. zephyr-app-commands::
+   :zephyr-app: samples/hello_world
+   :board: gd32c231c_eval
+   :goals: flash
+   :flash-args: --runner jlink
+   :compact:
 
 Debugging
 =========
 
-You can debug an application in the usual way. Here is an example for the
-:ref:`hello_world` application.
+Use the onboard GD-Link interface or an external SWD probe:
 
-.. code-block:: console
+.. zephyr-app-commands::
+   :zephyr-app: samples/hello_world
+   :board: gd32c231c_eval
+   :goals: debug
+   :compact:
 
-   west debug
+References
+**********
+
+.. target-notes::
+
+.. _GD-Link Utility Programmer:
+   https://www.gd32mcu.com/en/download/7?kw=GD32C2
+
+.. _GigaDevice download center:
+   https://www.gigadevice.com/en/download/

@@ -15,11 +15,12 @@
 
 #include <zephyr/autoconf.h>
 #include <zephyr/bluetooth/assigned_numbers.h>
+#include <zephyr/bluetooth/att.h>
 #include <zephyr/bluetooth/audio/audio.h>
 #include <zephyr/bluetooth/audio/bap.h>
-#include <zephyr/bluetooth/att.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/data.h>
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/hci.h>
 #include <zephyr/bluetooth/hci_types.h>
@@ -34,6 +35,8 @@ LOG_MODULE_REGISTER(bt_audio, CONFIG_BT_AUDIO_LOG_LEVEL);
 int bt_audio_data_parse(const uint8_t ltv[], size_t size,
 			bool (*func)(struct bt_data *data, void *user_data), void *user_data)
 {
+	size_t i = 0U;
+
 	if (ltv == NULL) {
 		LOG_DBG("ltv is NULL");
 
@@ -46,7 +49,7 @@ int bt_audio_data_parse(const uint8_t ltv[], size_t size,
 		return -EINVAL;
 	}
 
-	for (size_t i = 0; i < size;) {
+	while (i < size) {
 		const uint8_t len = ltv[i];
 		struct bt_data data;
 
@@ -58,10 +61,11 @@ int bt_audio_data_parse(const uint8_t ltv[], size_t size,
 
 		i++; /* Increment as we have parsed the len field */
 
-		data.type = ltv[i++];
+		data.type = ltv[i];
+		i++;
 		data.data_len = len - sizeof(data.type);
 
-		if (data.data_len > 0) {
+		if (data.data_len > 0U) {
 			data.data = &ltv[i];
 		} else {
 			data.data = NULL;
@@ -71,9 +75,6 @@ int bt_audio_data_parse(const uint8_t ltv[], size_t size,
 			return -ECANCELED;
 		}
 
-		/* Since we are incrementing i by the value_len, we don't need to increment it
-		 * further in the `for` statement
-		 */
 		i += data.data_len;
 	}
 
@@ -271,17 +272,5 @@ ssize_t bt_audio_ccc_cfg_write(struct bt_conn *conn, const struct bt_gatt_attr *
 	}
 
 	return sizeof(value);
-}
-
-uint16_t bt_audio_get_max_ntf_size(struct bt_conn *conn)
-{
-	const uint8_t att_ntf_header_size = 3; /* opcode (1) + handle (2) */
-	const uint16_t mtu = conn == NULL ? 0 : bt_gatt_get_mtu(conn);
-
-	if (mtu > att_ntf_header_size) {
-		return mtu - att_ntf_header_size;
-	}
-
-	return 0U;
 }
 #endif /* CONFIG_BT_CONN */

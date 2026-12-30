@@ -107,8 +107,8 @@ static inline void dcache_clean(uint32_t addr, uint32_t size)
 #define MCK_FREQ_HZ	SOC_ATMEL_SAM0_MCK_FREQ_HZ
 #elif CONFIG_SOC_FAMILY_ATMEL_SAM
 #define MCK_FREQ_HZ	SOC_ATMEL_SAM_MCK_FREQ_HZ
-#elif defined(CONFIG_SOC_SAMA7G54)
-#define MCK_FREQ_HZ	MHZ(125)
+#elif defined(CONFIG_SOC_SERIES_SAMA7G5) || defined(CONFIG_SOC_SERIES_SAMA7D6)
+/* MCK rate is obtained at runtime from the clock controller */
 #else
 #error Unsupported SoC family
 #endif
@@ -142,12 +142,15 @@ static inline void dcache_clean(uint32_t addr, uint32_t size)
 #endif /* !CONFIG_NET_TEST */
 
 /* if GMAC_UR_MIM_RGMII (new for sama7g5) is defined, the media interface mode
- * supported are: mii, rmii and gmii. Otherwise mii and rmii are supported.
+ * supported are: mii, rmii and rgmii. Otherwise mii and rmii are supported.
+ * The enum indexes for mii, rmii, gmii, rgmii are 0 ~ 3. As the enum index for
+ * rgmii is 3, here defines SAM_GMAC_PHY_CONNECTION_TYPE_MAX to 3 when RGMII is
+ * supported.
  */
 #ifndef GMAC_UR_MIM_RGMII
 #define SAM_GMAC_PHY_CONNECTION_TYPE_MAX 1
 #else
-#define SAM_GMAC_PHY_CONNECTION_TYPE_MAX 2
+#define SAM_GMAC_PHY_CONNECTION_TYPE_MAX 3
 #endif
 
 /* RX descriptors list */
@@ -348,45 +351,6 @@ static inline void eth_sam_gmac_init_qav(Gmac *gmac)
 
 #endif
 
-#if GMAC_MULTIPLE_TX_PACKETS == 1
-/*
- * Reset ring buffer
- */
-static void ring_buffer_reset(struct ring_buffer *rb)
-{
-	rb->head = 0U;
-	rb->tail = 0U;
-}
-
-/*
- * Get one 32 bit item from the ring buffer
- */
-static uint32_t ring_buffer_get(struct ring_buffer *rb)
-{
-	uint32_t val;
-
-	__ASSERT(rb->tail != rb->head,
-		 "retrieving data from empty ring buffer");
-
-	val = rb->buf[rb->tail];
-	MODULO_INC(rb->tail, rb->len);
-
-	return val;
-}
-
-/*
- * Put one 32 bit item into the ring buffer
- */
-static void ring_buffer_put(struct ring_buffer *rb, uint32_t val)
-{
-	rb->buf[rb->head] = val;
-	MODULO_INC(rb->head, rb->len);
-
-	__ASSERT(rb->tail != rb->head,
-		 "ring buffer overflow");
-}
-#endif
-
 /*
  * Free pre-reserved RX buffers
  */
@@ -394,8 +358,7 @@ static void free_rx_bufs(struct net_buf **rx_frag_list, uint16_t len)
 {
 	for (int i = 0; i < len; i++) {
 		if (rx_frag_list[i]) {
-			net_buf_unref(rx_frag_list[i]);
-			rx_frag_list[i] = NULL;
+			net_buf_drop(&rx_frag_list[i]);
 		}
 	}
 }
@@ -408,12 +371,19 @@ static void mac_addr_set(Gmac *gmac, uint8_t index,
 {
 	__ASSERT(index < 4, "index has to be in the range 0..3");
 
+#if defined(CONFIG_SOC_SERIES_SAMA7D6)
+	uint32_t offset = (GMAC_SAB2_REG_OFST - GMAC_SAB1_REG_OFST) * index;
+
+	sys_write32(sys_get_le32(mac_addr), (mm_reg_t)gmac + GMAC_SAB1_REG_OFST + offset);
+	sys_write32(sys_get_le16(&mac_addr[4]), (mm_reg_t)gmac + GMAC_SAT1_REG_OFST + offset);
+#else
 	gmac->GMAC_SA[index].GMAC_SAB =   (mac_addr[3] << 24)
 					| (mac_addr[2] << 16)
 					| (mac_addr[1] <<  8)
 					| (mac_addr[0]);
 	gmac->GMAC_SA[index].GMAC_SAT =   (mac_addr[5] <<  8)
 					| (mac_addr[4]);
+#endif
 }
 
 /*
@@ -477,9 +447,9 @@ static void tx_descriptors_init(Gmac *gmac, struct gmac_queue *queue)
 
 #if GMAC_MULTIPLE_TX_PACKETS == 1
 	/* Reset TX frame list */
-	ring_buffer_reset(&queue->tx_frag_list);
+	sys_ringq_reset(&queue->tx_frag_list);
 #if defined(CONFIG_PTP_CLOCK_SAM_GMAC)
-	ring_buffer_reset(&queue->tx_frames);
+	sys_ringq_reset(&queue->tx_frames);
 #endif
 #endif
 }
@@ -632,6 +602,7 @@ static inline void timestamp_rx_pkt(Gmac *gmac, struct gptp_hdr *hdr,
 	}
 
 	net_pkt_set_timestamp(pkt, &timestamp);
+	net_pkt_set_rx_timestamping(pkt, true);
 }
 
 #endif
@@ -670,14 +641,18 @@ static void tx_completed(Gmac *gmac, struct gmac_queue *queue)
 		k_sem_give(&queue->tx_desc_sem);
 
 		/* Release net buffer to the buffer pool */
-		frag = UINT_TO_POINTER(ring_buffer_get(&queue->tx_frag_list));
+		if (sys_ringq_get(&queue->tx_frag_list, &frag)) {
+			__ASSERT(false, "Failed to get frag from tx_frag_list ringq");
+		}
 		net_pkt_frag_unref(frag);
 		LOG_DBG("Dropping frag %p", frag);
 
 		if (tx_desc->w1 & GMAC_TXW1_LASTBUFFER) {
 #if defined(CONFIG_PTP_CLOCK_SAM_GMAC)
 			/* Release net packet to the packet pool */
-			pkt = UINT_TO_POINTER(ring_buffer_get(&queue->tx_frames));
+			if (sys_ringq_get(&queue->tx_frames, &pkt)) {
+				__ASSERT(false, "Failed to get pkt from tx_frames ringq");
+			}
 
 #if defined(CONFIG_NET_GPTP)
 			hdr = check_gptp_msg(get_iface(dev_data),
@@ -705,10 +680,10 @@ static void tx_error_handler(Gmac *gmac, struct gmac_queue *queue)
 {
 #if GMAC_MULTIPLE_TX_PACKETS == 1
 	struct net_buf *frag;
-	struct ring_buffer *tx_frag_list = &queue->tx_frag_list;
+	struct sys_ringq *tx_frag_list = &queue->tx_frag_list;
 #if defined(CONFIG_PTP_CLOCK_SAM_GMAC)
 	struct net_pkt *pkt;
-	struct ring_buffer *tx_frames = &queue->tx_frames;
+	struct sys_ringq *tx_frames = &queue->tx_frames;
 #endif
 #endif
 
@@ -719,22 +694,20 @@ static void tx_error_handler(Gmac *gmac, struct gmac_queue *queue)
 
 #if GMAC_MULTIPLE_TX_PACKETS == 1
 	/* Free all frag resources in the TX path */
-	while (tx_frag_list->tail != tx_frag_list->head) {
+	while (!sys_ringq_empty(tx_frag_list)) {
 		/* Release net buffer to the buffer pool */
-		frag = UINT_TO_POINTER(tx_frag_list->buf[tx_frag_list->tail]);
+		sys_ringq_get(tx_frag_list, &frag);
 		net_pkt_frag_unref(frag);
 		LOG_DBG("Dropping frag %p", frag);
-		MODULO_INC(tx_frag_list->tail, tx_frag_list->len);
 	}
 
 #if defined(CONFIG_PTP_CLOCK_SAM_GMAC)
 	/* Free all pkt resources in the TX path */
-	while (tx_frames->tail != tx_frames->head) {
+	while (!sys_ringq_empty(tx_frames)) {
 		/* Release net packet to the packet pool */
-		pkt = UINT_TO_POINTER(tx_frames->buf[tx_frames->tail]);
+		sys_ringq_get(tx_frames, &pkt);
 		net_pkt_unref(pkt);
 		LOG_DBG("Dropping pkt %p", pkt);
-		MODULO_INC(tx_frames->tail, tx_frames->len);
 	}
 #endif
 
@@ -960,7 +933,7 @@ static int eth_sam_gmac_setup_qav_delta_bandwidth(Gmac *gmac, int queue_id,
 #endif
 
 #if defined(CONFIG_PTP_CLOCK_SAM_GMAC)
-static void gmac_setup_ptp_clock_divisors(Gmac *gmac)
+static void gmac_setup_ptp_clock_divisors(Gmac *gmac, uint32_t mck_freq_hz)
 {
 	int mck_divs[] = {10, 5, 2};
 	double min_cycles;
@@ -970,7 +943,7 @@ static void gmac_setup_ptp_clock_divisors(Gmac *gmac)
 
 	uint8_t cns, acns, nit;
 
-	min_cycles = MCK_FREQ_HZ;
+	min_cycles = mck_freq_hz;
 	min_period = NSEC_PER_SEC;
 
 	for (i = 0; i < ARRAY_SIZE(mck_divs); ++i) {
@@ -998,11 +971,13 @@ static void gmac_setup_ptp_clock_divisors(Gmac *gmac)
 }
 #endif
 
-static int gmac_init(Gmac *gmac, uint32_t gmac_ncfgr_val, const struct eth_sam_dev_cfg *const cfg)
+static int gmac_init(Gmac *gmac, uint32_t gmac_ncfgr_val, const struct device *dev)
 {
+	const struct eth_sam_dev_data *const dev_data = dev->data;
+	const struct eth_sam_dev_cfg *const cfg = dev->config;
 	int mck_divisor;
 
-	mck_divisor = get_mck_clock_divisor(MCK_FREQ_HZ);
+	mck_divisor = get_mck_clock_divisor(dev_data->mck_freq);
 	if (mck_divisor < 0) {
 		return mck_divisor;
 	}
@@ -1027,13 +1002,28 @@ static int gmac_init(Gmac *gmac, uint32_t gmac_ncfgr_val, const struct eth_sam_d
 	/* Default (RMII) is defined at atmel,gmac-common.yaml file */
 	switch (cfg->phy_conn_type) {
 	case 0: /* mii */
+#if defined(GMAC_UR_MIM_MII)
+		gmac->GMAC_UR = GMAC_UR_MIM_MII;
+#if defined(GMAC_NCR_MIIONRGMII_Msk)
+		gmac->GMAC_NCR |= GMAC_NCR_MIIONRGMII_Msk;
+#endif /* GMAC_NCR_MIIONRGMII_Msk */
+#elif defined(GMAC_UR_RMII_Msk)
+		gmac->GMAC_UR = 0;
+#else
 		gmac->GMAC_UR = 0x1;
+#endif
 		break;
 	case 1: /* rmii */
+#if defined(GMAC_UR_MIM_RMII)
+		gmac->GMAC_UR = GMAC_UR_MIM_RMII;
+#elif defined(GMAC_UR_RMII_Msk)
+		gmac->GMAC_UR = GMAC_UR_RMII_Msk;
+#else
 		gmac->GMAC_UR = 0x0;
+#endif
 		break;
 #ifdef GMAC_UR_MIM_RGMII
-	case 2: /* rgmii */
+	case 3: /* rgmii */
 		gmac->GMAC_UR = GMAC_UR_MIM_RGMII;
 		break;
 #endif
@@ -1051,7 +1041,7 @@ static int gmac_init(Gmac *gmac, uint32_t gmac_ncfgr_val, const struct eth_sam_d
 
 #if defined(CONFIG_PTP_CLOCK_SAM_GMAC)
 	/* Initialize PTP Clock Registers */
-	gmac_setup_ptp_clock_divisors(gmac);
+	gmac_setup_ptp_clock_divisors(gmac, dev_data->mck_freq);
 
 	gmac->GMAC_TN = 0;
 	gmac->GMAC_TSH = 0;
@@ -1301,7 +1291,7 @@ static void eth_rx(struct gmac_queue *queue)
 #if defined(CONFIG_NET_GPTP)
 	const struct device *const dev = net_if_get_device(dev_data->iface);
 	const struct eth_sam_dev_cfg *const cfg = dev->config;
-	Gmac *gmac = cfg->regs;
+	Gmac *gmac = (Gmac *)DEVICE_MMIO_GET(dev);
 	struct gptp_hdr *hdr;
 #endif
 
@@ -1363,9 +1353,8 @@ static int priority2queue(enum net_priority priority)
 
 static int eth_tx(const struct device *dev, struct net_pkt *pkt)
 {
-	const struct eth_sam_dev_cfg *const cfg = dev->config;
 	struct eth_sam_dev_data *const dev_data = dev->data;
-	Gmac *gmac = cfg->regs;
+	Gmac *gmac = (Gmac *)DEVICE_MMIO_GET(dev);
 	struct gmac_queue *queue;
 	struct gmac_desc_list *tx_desc_list;
 	struct gmac_desc *tx_desc;
@@ -1457,7 +1446,9 @@ static int eth_tx(const struct device *dev, struct net_pkt *pkt)
 			 "tx_desc_list overflow");
 
 		/* Account for a sent frag */
-		ring_buffer_put(&queue->tx_frag_list, POINTER_TO_UINT(frag));
+		if (sys_ringq_put(&queue->tx_frag_list, &frag)) {
+			__ASSERT(false, "tx_frag_list ringq full");
+		}
 
 		/* frag is internally queued, so it requires to hold a reference */
 		net_pkt_frag_ref(frag);
@@ -1495,7 +1486,9 @@ static int eth_tx(const struct device *dev, struct net_pkt *pkt)
 #if GMAC_MULTIPLE_TX_PACKETS == 1
 #if defined(CONFIG_PTP_CLOCK_SAM_GMAC)
 	/* Account for a sent frame */
-	ring_buffer_put(&queue->tx_frames, POINTER_TO_UINT(pkt));
+	if (sys_ringq_put(&queue->tx_frames, &pkt)) {
+		__ASSERT(false, "tx_frames ringq full");
+	}
 
 	/* pkt is internally queued, so it requires to hold a reference */
 	net_pkt_ref(pkt);
@@ -1536,9 +1529,8 @@ static int eth_tx(const struct device *dev, struct net_pkt *pkt)
 
 static void queue0_isr(const struct device *dev)
 {
-	const struct eth_sam_dev_cfg *const cfg = dev->config;
 	struct eth_sam_dev_data *const dev_data = dev->data;
-	Gmac *gmac = cfg->regs;
+	Gmac *gmac = (Gmac *)DEVICE_MMIO_GET(dev);
 	struct gmac_queue *queue;
 	struct gmac_desc_list *rx_desc_list;
 	struct gmac_desc_list *tx_desc_list;
@@ -1589,7 +1581,7 @@ static inline void priority_queue_isr(const struct device *dev,
 {
 	const struct eth_sam_dev_cfg *const cfg = dev->config;
 	struct eth_sam_dev_data *const dev_data = dev->data;
-	Gmac *gmac = cfg->regs;
+	Gmac *gmac = (Gmac *)DEVICE_MMIO_GET(dev);
 	struct gmac_queue *queue;
 	struct gmac_desc_list *rx_desc_list;
 	struct gmac_desc_list *tx_desc_list;
@@ -1672,15 +1664,33 @@ static void queue5_isr(const struct device *dev)
 static int eth_initialize(const struct device *dev)
 {
 	const struct eth_sam_dev_cfg *const cfg = dev->config;
+	struct eth_sam_dev_data *const dev_data = dev->data;
 	int retval;
 
+#if defined(MCK_FREQ_HZ)
+	dev_data->mck_freq = MCK_FREQ_HZ;
+#else /* !MCK_FREQ_HZ */
+	const struct atmel_sam_pmc_config sama5d2_mck_clk_cfg =
+		SAM_DT_CLOCK_PMC_CFG(1, DT_PARENT(DT_INST(0, atmel_sam_gmac)));
+
+	/* Fetch MCK rate once and cache it for later use */
+	retval = clock_control_get_rate(DEVICE_DT_GET(DT_NODELABEL(pmc)),
+					(clock_control_subsys_t)&sama5d2_mck_clk_cfg,
+					&dev_data->mck_freq);
+	if (retval < 0) {
+		LOG_ERR("Failed to get MCK clock rate");
+		return retval;
+	}
+#endif
+
+	DEVICE_MMIO_MAP(dev, K_MEM_CACHE_NONE);
 	cfg->config_func();
 
 #ifdef CONFIG_SOC_FAMILY_ATMEL_SAM
 	/* Enable GMAC module's clock */
 	(void)clock_control_on(SAM_DT_PMC_CONTROLLER,
 			       (clock_control_subsys_t)&cfg->clock_cfg);
-#elif defined(CONFIG_SOC_SAMA7G54)
+#elif defined(CONFIG_SOC_SERIES_SAMA7G5) || defined(CONFIG_SOC_SERIES_SAMA7D6)
 #else
 	/* Enable MCLK clock on GMAC */
 	MCLK->AHBMASK.reg |= MCLK_AHBMASK_GMAC;
@@ -1698,23 +1708,18 @@ static void phy_link_state_changed(const struct device *pdev,
 {
 	const struct device *dev = (const struct device *) user_data;
 	struct eth_sam_dev_data *const dev_data = dev->data;
-	const struct eth_sam_dev_cfg *const cfg = dev->config;
 	bool is_up;
 
 	is_up = state->is_up;
 
 	if (is_up && !dev_data->link_up) {
-		LOG_INF("%s Link up", dev->name);
-
 		/* Announce link up status */
 		dev_data->link_up = true;
 		net_eth_carrier_on(dev_data->iface);
 
 		/* Set up link */
-		link_configure(cfg->regs, state->speed);
+		link_configure((Gmac *)DEVICE_MMIO_GET(dev), state->speed);
 	} else if (!is_up && dev_data->link_up) {
-		LOG_INF("%s Link down", dev->name);
-
 		/* Announce link down status */
 		dev_data->link_up = false;
 		net_eth_carrier_off(dev_data->iface);
@@ -1734,6 +1739,7 @@ static void eth_iface_init(struct net_if *iface)
 	const struct device *dev = net_if_get_device(iface);
 	struct eth_sam_dev_data *const dev_data = dev->data;
 	const struct eth_sam_dev_cfg *const cfg = dev->config;
+	Gmac *gmac = (Gmac *)DEVICE_MMIO_GET(dev);
 	uint32_t gmac_ncfgr_val;
 	int result;
 	int i;
@@ -1750,14 +1756,14 @@ static void eth_iface_init(struct net_if *iface)
 		  GMAC_NCFGR_MTIHEN  /* Multicast Hash Enable */
 		| GMAC_NCFGR_LFERD   /* Length Field Error Frame Discard */
 		| GMAC_NCFGR_RFCS    /* Remove Frame Check Sequence */
-#ifdef CONFIG_SOC_SAMA7G54
+#if defined(CONFIG_SOC_SERIES_SAMA7G5) || defined(CONFIG_SOC_SERIES_SAMA7D6)
 		| GMAC_NCFGR_DBW(1)  /* Data Bus Width. Must always be written to ‘1’ */
 #endif
 #ifdef CONFIG_NET_VLAN
 		| GMAC_NCFGR_MAXFS
 #endif
 		| GMAC_NCFGR_RXCOEN; /* Receive Checksum Offload Enable */
-	result = gmac_init(cfg->regs, gmac_ncfgr_val, cfg);
+	result = gmac_init(gmac, gmac_ncfgr_val, dev);
 	if (result < 0) {
 		LOG_ERR("%s Unable to initialize ETH driver", dev->name);
 		return;
@@ -1775,7 +1781,7 @@ static void eth_iface_init(struct net_if *iface)
 		dev_data->mac_addr[4], dev_data->mac_addr[5]);
 
 	/* Set MAC Address for frame filtering logic */
-	mac_addr_set(cfg->regs, 0, dev_data->mac_addr);
+	mac_addr_set(gmac, 0, dev_data->mac_addr);
 
 	/* Register Ethernet MAC Address with the upper layer */
 	net_if_set_link_addr(iface, dev_data->mac_addr,
@@ -1784,7 +1790,7 @@ static void eth_iface_init(struct net_if *iface)
 
 	/* Initialize GMAC queues */
 	for (i = GMAC_QUE_0; i < cfg->num_queues; i++) {
-		result = queue_init(cfg->regs, &dev_data->queue_list[i]);
+		result = queue_init(gmac, &dev_data->queue_list[i]);
 		if (result < 0) {
 			LOG_ERR("%s Unable to initialize ETH queue%d", dev->name, i);
 			return;
@@ -1794,7 +1800,7 @@ static void eth_iface_init(struct net_if *iface)
 #if GMAC_ACTIVE_PRIORITY_QUEUE_NUM >= 1
 #if defined(CONFIG_ETH_SAM_GMAC_FORCE_QUEUE)
 	for (i = 0; i < CONFIG_NET_TC_RX_COUNT; ++i) {
-		cfg->regs->GMAC_ST1RPQ[i] =
+		gmac->GMAC_ST1RPQ[i] =
 			GMAC_ST1RPQ_DSTCM(i) |
 			GMAC_ST1RPQ_QNB(CONFIG_ETH_SAM_GMAC_FORCED_QUEUE);
 	}
@@ -1804,8 +1810,7 @@ static void eth_iface_init(struct net_if *iface)
 	 * Map them 1:1 - TC 0 -> Queue 0, TC 1 -> Queue 1 etc.
 	 */
 	for (i = 0; i < CONFIG_NET_TC_RX_COUNT; ++i) {
-		cfg->regs->GMAC_ST1RPQ[i] =
-			GMAC_ST1RPQ_DSTCM(i) | GMAC_ST1RPQ_QNB(i);
+		gmac->GMAC_ST1RPQ[i] = GMAC_ST1RPQ_DSTCM(i) | GMAC_ST1RPQ_QNB(i);
 	}
 #elif defined(CONFIG_NET_VLAN)
 	/* If VLAN is enabled, route packets according to VLAN priority */
@@ -1818,12 +1823,12 @@ static void eth_iface_init(struct net_if *iface)
 			continue;
 		}
 
-		if (i >= ARRAY_SIZE(cfg->regs->GMAC_ST2RPQ)) {
+		if (i >= ARRAY_SIZE(gmac->GMAC_ST2RPQ)) {
 			/* No more screening registers available */
 			break;
 		}
 
-		cfg->regs->GMAC_ST2RPQ[i++] =
+		gmac->GMAC_ST2RPQ[i++] =
 			GMAC_ST2RPQ_QNB(priority2queue(j))
 			| GMAC_ST2RPQ_VLANP(j)
 			| GMAC_ST2RPQ_VLANE;
@@ -1849,9 +1854,6 @@ static enum ethernet_hw_caps eth_sam_gmac_get_capabilities(const struct device *
 #if defined(CONFIG_NET_VLAN)
 		ETHERNET_HW_VLAN |
 #endif
-#if defined(CONFIG_PTP_CLOCK_SAM_GMAC)
-		ETHERNET_PTP |
-#endif
 		ETHERNET_PRIORITY_QUEUES |
 #if GMAC_ACTIVE_PRIORITY_QUEUE_NUM >= 1
 		ETHERNET_QAV |
@@ -1865,7 +1867,7 @@ static int eth_sam_gmac_set_qav_param(const struct device *dev,
 				      const struct ethernet_config *config)
 {
 	const struct eth_sam_dev_cfg *const cfg = dev->config;
-	Gmac *gmac = cfg->regs;
+	Gmac *gmac = (Gmac *)DEVICE_MMIO_GET(dev);
 	enum ethernet_qav_param_type qav_param_type;
 	unsigned int delta_bandwidth;
 	unsigned int idle_slope;
@@ -1917,14 +1919,13 @@ static int eth_sam_gmac_set_config(const struct device *dev,
 	case ETHERNET_CONFIG_TYPE_MAC_ADDRESS:
 	{
 		struct eth_sam_dev_data *const dev_data = dev->data;
-		const struct eth_sam_dev_cfg *const cfg = dev->config;
 
 		memcpy(dev_data->mac_addr,
 		       config->mac_address.addr,
 		       sizeof(dev_data->mac_addr));
 
 		/* Set MAC Address for frame filtering logic */
-		mac_addr_set(cfg->regs, 0, dev_data->mac_addr);
+		mac_addr_set((Gmac *)DEVICE_MMIO_GET(dev), 0, dev_data->mac_addr);
 
 		LOG_INF("%s MAC set to %02x:%02x:%02x:%02x:%02x:%02x",
 			dev->name,
@@ -1948,7 +1949,7 @@ static int eth_sam_gmac_get_qav_param(const struct device *dev,
 				      struct ethernet_config *config)
 {
 	const struct eth_sam_dev_cfg *const cfg = dev->config;
-	Gmac *gmac = cfg->regs;
+	Gmac *gmac = (Gmac *)DEVICE_MMIO_GET(dev);
 	enum ethernet_qav_param_type qav_param_type;
 	int queue_id;
 	bool *enabled;
@@ -2093,7 +2094,7 @@ static const struct ethernet_api eth_api = {
 		IF_ENABLED(CONFIG_PTP_CLOCK_SAM_GMAC,					\
 			(DEVICE_DECLARE(gmac_ptp_clock_##n);))				\
 		static const struct eth_sam_dev_cfg eth##n##_config = {			\
-			.regs = (Gmac *)DT_REG_ADDR(DT_INST_PARENT(n)),			\
+			DEVICE_MMIO_ROM_INIT(DT_INST_PARENT(n)),			\
 			.pcfg = PINCTRL_DT_INST_DEV_CONFIG_GET(n),			\
 			CFG_CLK_DEFN(n)							\
 			.config_func = eth##n##_irq_config,				\
@@ -2141,20 +2142,18 @@ static const struct ethernet_api eth_api = {
 
 #if GMAC_MULTIPLE_TX_PACKETS == 1
 #define BUF_TX_FRAG_LIST_QUE(n, x)							\
-		(uint32_t *)&tx_frag_list##n##_que[PRIORITY_QUEUE##x##_TX_DESC_IDX]
+		(uint8_t *)&tx_frag_list##n##_que[PRIORITY_QUEUE##x##_TX_DESC_IDX]
 #define DEFN_TX_FLAG_LIST(n, x)								\
-		.tx_frag_list = {							\
-			.buf = BUF_TX_FRAG_LIST_QUE(n, x),				\
-			.len = MAIN_QUEUE_TX_DESC_COUNT,				\
-		},
+		.tx_frag_list = SYS_RINGQ_INIT(BUF_TX_FRAG_LIST_QUE(n, x),		\
+					       sizeof(struct net_buf *),		\
+					       MAIN_QUEUE_TX_DESC_COUNT),
 
 #if defined(CONFIG_PTP_CLOCK_SAM_GMAC)
-#define BUF_TX_FRAME_LIST_QUE(n, x) (uint32_t *)&tx_frame_list##n##_que[x * NET_PKT_PER_QUE]
+#define BUF_TX_FRAME_LIST_QUE(n, x) (uint8_t *)&tx_frame_list##n##_que[x * NET_PKT_PER_QUE]
 #define DEFN_TX_FRAME_LIST(n, x)							\
-		.tx_frames = {								\
-			.buf = BUF_TX_FRAME_LIST_QUE(n, x),				\
-			.len = NET_PKT_PER_QUE,						\
-		},
+		.tx_frames = SYS_RINGQ_INIT(BUF_TX_FRAME_LIST_QUE(n, x),		\
+					    sizeof(struct net_pkt *),			\
+					    NET_PKT_PER_QUE),
 #else /* CONFIG_PTP_CLOCK_SAM_GMAC */
 #define DEFN_TX_FRAME_LIST(n, x)
 #endif /* CONFIG_PTP_CLOCK_SAM_GMAC */
@@ -2234,7 +2233,7 @@ static int ptp_clock_sam_gmac_set(const struct device *dev,
 				  struct net_ptp_time *tm)
 {
 	const struct eth_sam_dev_cfg *const cfg = dev->config;
-	Gmac *gmac = cfg->regs;
+	Gmac *gmac = (Gmac *)DEVICE_MMIO_GET(dev);
 
 	gmac->GMAC_TSH = tm->_sec.high & 0xffff;
 	gmac->GMAC_TSL = tm->_sec.low & 0xffffffff;
@@ -2247,7 +2246,7 @@ static int ptp_clock_sam_gmac_get(const struct device *dev,
 				  struct net_ptp_time *tm)
 {
 	const struct eth_sam_dev_cfg *const cfg = dev->config;
-	Gmac *gmac = cfg->regs;
+	Gmac *gmac = (Gmac *)DEVICE_MMIO_GET(dev);
 
 	tm->second = ((uint64_t)(gmac->GMAC_TSH & 0xffff) << 32) | gmac->GMAC_TSL;
 	tm->nanosecond = gmac->GMAC_TN;
@@ -2258,7 +2257,7 @@ static int ptp_clock_sam_gmac_get(const struct device *dev,
 static int ptp_clock_sam_gmac_adjust(const struct device *dev, int increment)
 {
 	const struct eth_sam_dev_cfg *const cfg = dev->config;
-	Gmac *gmac = cfg->regs;
+	Gmac *gmac = (Gmac *)DEVICE_MMIO_GET(dev);
 
 	if ((increment <= -(int)NSEC_PER_SEC) || (increment >= (int)NSEC_PER_SEC)) {
 		return -EINVAL;

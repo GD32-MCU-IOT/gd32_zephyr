@@ -35,6 +35,7 @@ adaptrum	Adaptrum, Inc.
 adh	AD Holdings Plc.
 adh-tech	ADH Technology Co. Ltd.
 adi	Analog Devices, Inc.
+adsemi	AD Semiconductor Co., Ltd.
 advantech	Advantech Corporation
 aeroflexgaisler	Aeroflex Gaisler AB
 aesc	Aesc Silicon
@@ -82,6 +83,7 @@ arduino	Arduino
 aries	Aries Embedded GmbH
 arm	ARM Ltd.
 armadeus	ARMadeus Systems SARL
+armfly	Armfly
 arrow	Arrow Electronics
 artesyn	Artesyn Embedded Technologies Inc.
 asahi-kasei	Asahi Kasei Corp.
@@ -105,6 +107,7 @@ azoteq	Azoteq (Pty) Ltd
 azw	Shenzhen AZW Technology Co., Ltd.
 baikal	BAIKAL ELECTRONICS, JSC
 bananapi	BIPAI KEJI LIMITED
+barth	Barth Elektronik GmbH
 bbc	BBC
 bcdevices	Blue Clover Devices
 beacon	Compass Electronics Group, LLC
@@ -113,6 +116,7 @@ bflb	Bouffalo Lab (Nanjing) Co., Ltd.
 bhf	Beckhoff Automation GmbH & Co. KG
 bitmain	Bitmain Technologies
 blackberry	BlackBerry Limited
+bliiot	BLIIoT Technology Co., Ltd.
 blues	Blues Wireless
 blutek	BluTek Power
 boe	BOE Technology Group Co., Ltd.
@@ -129,20 +133,24 @@ calxeda	Calxeda
 canaan	Canaan, Inc.
 caninos	Caninos Loucos Program
 canis	Canis Automotive Labs
+canmodule	CAN-module, FOP
 capella	Capella Microsystems, Inc
 cascoda	Cascoda, Ltd.
 catalyst	Catalyst Semiconductor, Inc.
 cavium	Cavium, Inc.
+cdac	Centre for Development of Advanced Computing (C-DAC)
 cdns	Cadence Design Systems Inc.
 cdtech	CDTech(H.K.) Electronics Limited
 cellwise	CellWise Microelectronics Co., Ltd
 ceva	Ceva, Inc.
+cfsensor	CFSensor Co., Ltd
 checkpoint	Check Point Software Technologies Ltd.
 chefree	Chefree Technology Corp.
 chipidea	Chipidea, Inc
 chipone	ChipOne
 chipsemi	Chipsemi Corp.
 chipspark	ChipSPARK
+chipwealth	Chip Wealth Technology Ltd.
 chrontel	Chrontel, Inc.
 chrp	Common Hardware Reference Platform
 chunghwa	Chunghwa Picture Tubes Ltd.
@@ -256,9 +264,11 @@ fcs	Fairchild Semiconductor
 feixin	Shenzhen Feixin Photoelectic Co., Ltd
 feiyang	Shenzhen Fly Young Technology Co.,LTD.
 festo	Festo SE & Co. KG
+fibocom	Fibocom Wireless Inc.
 fii	Foxconn Industrial Internet
 fintek	Feature Integration Technology Inc.
 firefly	Firefly
+fitipower	Fitipower Integrated Technology Inc.
 flysky	FlySky
 fobe	FoBE Studio
 focaltech	FocalTech Systems Co.,Ltd
@@ -301,6 +311,7 @@ hannstar	HannStar Display Corporation
 haoyu	Haoyu Microelectronic Co. Ltd.
 hardkernel	Hardkernel Co., Ltd
 hazard3	Hazard3 by Luke Wren
+heimann	Heimann Sensor GmbH
 heltec	Chengdu Heltec Automation Technology Co., Ltd.
 hideep	HiDeep Inc.
 himax	Himax Technologies, Inc.
@@ -363,8 +374,10 @@ jdi	Japan Display Inc.
 jedec	JEDEC Solid State Technology Association
 jesurun	Shenzhen Jesurun Electronics Business Dept.
 jhd	Shenzhen Jinghua Displays Electronics Co., Ltd.
+jhoinrch	Jhoinrch
 jianda	Jiandangjing Technology Co., Ltd.
 jlc	Shenzhen JLC Technology Group Co., Ltd.
+kaga-fei	KAGA FEI Co., Ltd.
 kam	Kamstrup A/S
 karo	Ka-Ro electronics GmbH
 keithkoep	Keith & Koep GmbH
@@ -395,6 +408,7 @@ leez	Leez
 lego	LEGO Systems A/S
 lemaker	Shenzhen LeMaker Technology Co., Ltd.
 lenovo	Lenovo Group Ltd.
+levetop	LeveTop Semiconductor
 lg	LG Corporation
 lgphilips	LG Display
 libretech	Shenzhen Libre Technology Co., Ltd
@@ -418,6 +432,7 @@ loongson	Loongson Technology Corporation Limited
 lowrisc	lowRISC Community Interest Company
 lsi	LSI Corp. (LSI Logic)
 luatos	LuatOS Team
+luckfox	Shenzhen Luckfox Technology Co., Ltd.
 lwn	Liebherr-Werk Nenzing GmbH
 lxa	Linux Automation GmbH
 m5stack	M5Stack
@@ -425,6 +440,7 @@ macnica	Macnica Americas
 madmachine	Shenzhen FeiKaiTe Technology Co., Ltd.
 makerbase	Makerbase Co., Ltd.
 makerdiary	Shenzhen Zaowubang Technology Co., Ltd.
+makerfabs	Makerfabs
 mantix	Mantix Display Technology Co.,Ltd.
 mapleboard	Mapleboard.org
 marvell	Marvell Technology Group Ltd.
@@ -475,6 +491,7 @@ mti	Imagination Technologies Ltd. (formerly MIPS Technologies Inc.)
 multi-inno	Multi-Inno Technology Co.,Ltd
 mundoreader	Mundo Reader S.L.
 murata	Murata Manufacturing Co., Ltd.
+muselab	MuseLab Electronics
 mxchip	Shanghai MXCHIP Information Technology Co., Ltd.
 mxicy	Macronix International Co., Ltd.
 myir	MYIR Tech Limited
@@ -501,6 +518,7 @@ norik	Norik Systems
 noritake	Noritake Co., Inc. Electronics Division
 novtech	NovTech, Inc.
 nuclei	Nuclei System Technology
+nucode	NUCODE Co., Ltd. (nuworks.io)
 nutsboard	NutsBoard
 nuvoton	Nuvoton Technology Corporation
 nvd	New Vision Display
@@ -525,6 +543,7 @@ openthread	OpenThread.io
 option	Option NV
 oranth	Shenzhen Oranth Technology Co., Ltd.
 orcl	Oracle Corporation
+orientdisplay	Orient Display
 orisetech	Orise Technology
 ortustech	Ortus Technology Co., Ltd.
 osddisplays	OSD Displays
@@ -544,6 +563,7 @@ peregrine	Peregrine Consultoria e Servicos
 pericom	Pericom Technology Inc.
 pervasive	Pervasive Displays, Inc.
 phicomm	PHICOMM Co., Ltd.
+philips	Koninklijke Philips N.V.
 phosense	Beijing Phosense Electronic Technology Co., Ltd.
 phytec	PHYTEC
 picochip	Picochip Ltd
@@ -641,6 +661,7 @@ sff	Small Form Factor Committee
 sgd	Solomon Goldentek Display Corporation
 sgmicro	SG Micro Corp
 sgx	SGX Sensortech
+shakti	SHAKTI Processor Program
 sharp	Sharp Corporation
 shimafuji	Shimafuji Electric, Inc.
 shiratech	Shiratech Solutions
@@ -702,6 +723,7 @@ swir	Sierra Wireless
 syna	Synaptics Inc.
 synochip	Hangzhou Synochip Data Security Technology Co., Ltd.
 synology	Synology, Inc.
+t3gemstone	T3 Gemstone
 tbs	TBS Technologies
 tbs-biometrics	Touchless Biometric Systems AG
 tcg	Trusted Computing Group
@@ -736,10 +758,13 @@ tpk	TPK U.S.A. LLC
 tplink	TP-LINK Technologies Co., Ltd.
 tpo	TPO
 tq	TQ-Systems GmbH
+trasna	Trasna
+trenz	Trenz Electronic
 tronfy	Tronfy
 tronsmart	Tronsmart
 truly	Truly Semiconductors Limited
 tsd	Theobroma Systems Design und Consulting GmbH
+tuya	Tuya Inc.
 tyan	Tyan Computer Corporation
 u-blox	u-blox
 u-boot	U-Boot bootloader
@@ -747,6 +772,7 @@ ubnt	Ubiquiti Networks
 ucrobotics	uCRobotics
 udoo	Udoo
 ugoos	Ugoos Industrial Co., Ltd.
+uiap	Umeta & Ikki Automotive Parts
 ultrachip	UltraChip Inc.
 uniwest	United Western Technologies Corp (UniWest)
 up-bridge-the-gap	UP Bridge the Gap
@@ -776,6 +802,7 @@ vocore	VoCore Studio
 voipac	Voipac Technologies s.r.o.
 vot	Vision Optical Technology Co., Ltd.
 vxt	VXT Ltd
+waiken-smart	Dongguan Waiken-Smart Technology Co., Ltd.
 wand	Wandbord (Technexion)
 waveshare	Waveshare Electronics
 wch	WinChipHead

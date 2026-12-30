@@ -15,6 +15,7 @@
 #include <hal/nrf_uarte.h>
 #include <hal/nrf_timer.h>
 #include <zephyr/sys/util.h>
+#include <zephyr/sys/minmax.h>
 #include <zephyr/kernel.h>
 #include <zephyr/cache.h>
 #include <soc.h>
@@ -23,6 +24,10 @@
 #include <zephyr/linker/devicetree_regions.h>
 #include <zephyr/irq.h>
 #include <zephyr/logging/log.h>
+
+#ifdef CONFIG_UART_NRFX_UARTE_HFXO_ON_ACTIVE
+#include <zephyr/drivers/clock_control/nrf_clock_control.h>
+#endif
 
 LOG_MODULE_REGISTER(uart_nrfx_uarte, CONFIG_UART_LOG_LEVEL);
 
@@ -99,6 +104,18 @@ LOG_MODULE_REGISTER(uart_nrfx_uarte, CONFIG_UART_LOG_LEVEL);
 #if	(UARTE_FOR_EACH_INSTANCE(INSTANCE_PROP, (+), (0), frame_timeout_supported)) == \
 	(UARTE_FOR_EACH_INSTANCE(INSTANCE_PRESENT, (+), (0), frame_timeout_supported))
 #define UARTE_HAS_FRAME_TIMEOUT 1
+#endif
+
+#if defined(CONFIG_UARTE_NRFX_UARTE_HAS_DMAEND)
+BUILD_ASSERT(IS_ENABLED(UARTE_HAS_FRAME_TIMEOUT), "DMAEND support requires frame timeout support");
+BUILD_ASSERT(NRF_UARTE_HAS_DMAEND_TASK, "Devicetree enables an unsupported DMAEND task");
+BUILD_ASSERT(NRF_UARTE_HAS_FRAMETIMEOUT_DMAEND_SHORT,
+	     "Devicetree enables an unsupported FRAMETIMEOUT_DMAEND short");
+#endif
+
+#if defined(CONFIG_UARTE_NRFX_UARTE_HAS_DMAEND) && NRF_UARTE_HAS_DMAEND_TASK &&                    \
+	NRF_UARTE_HAS_FRAMETIMEOUT_DMAEND_SHORT
+#define UARTE_HAS_DMAEND 1
 #endif
 
 /* Frame timeout has a bug that countdown counter may not be triggered in some
@@ -222,6 +239,8 @@ struct uarte_async_rx {
 	uint8_t flush_cnt;
 	/* Flag indicating that STOPRX is triggered and RXTO is expected. */
 	bool stopped;
+	/* STOPRX must wait until ISR accounts for a pending ENDRX rollover. */
+	bool stoprx_deferred;
 	volatile bool enabled;
 	volatile bool discard_fifo;
 };
@@ -262,6 +281,10 @@ struct uarte_nrfx_data {
 #endif
 #ifdef UARTE_ANY_ASYNC
 	struct uarte_async_cb *async;
+#endif
+#ifdef CONFIG_UART_NRFX_UARTE_HFXO_ON_ACTIVE
+	struct onoff_client hfxo_client;
+	struct k_sem hfxo_ready;
 #endif
 	atomic_val_t poll_out_lock;
 	atomic_t flags;
@@ -669,6 +692,8 @@ static int uarte_nrfx_configure(const struct device *dev,
 
 #ifdef UARTE_HAS_FRAME_TIMEOUT
 	uarte_cfg.frame_timeout = NRF_UARTE_FRAME_TIMEOUT_EN;
+#elif NRF_UARTE_HAS_FRAME_TIMEOUT
+	uarte_cfg.frame_timeout = NRF_UARTE_FRAME_TIMEOUT_DIS;
 #endif
 
 #if NRF_UARTE_HAS_FRAME_SIZE
@@ -865,6 +890,27 @@ static void rx_buf_release(const struct device *dev, uint8_t *buf)
 	user_callback(dev, &evt);
 }
 
+#ifdef UARTE_HAS_FRAME_TIMEOUT
+#ifdef UARTE_HAS_DMAEND
+#define FRAME_TIMEOUT_SHORT_ACTIVE NRF_UARTE_SHORT_FRAMETIMEOUT_DMAEND
+#define FRAME_TIMEOUT_SHORTS_ALL                                                                   \
+	(NRF_UARTE_SHORT_FRAME_TIMEOUT_STOPRX | NRF_UARTE_SHORT_FRAMETIMEOUT_DMAEND)
+#else
+#define FRAME_TIMEOUT_SHORT_ACTIVE NRF_UARTE_SHORT_FRAME_TIMEOUT_STOPRX
+#define FRAME_TIMEOUT_SHORTS_ALL   NRF_UARTE_SHORT_FRAME_TIMEOUT_STOPRX
+#endif
+
+static void frame_timeout_shorts_disable(NRF_UARTE_Type *uarte)
+{
+	nrf_uarte_shorts_disable(uarte, FRAME_TIMEOUT_SHORTS_ALL);
+}
+
+static void frame_timeout_shorts_enable(NRF_UARTE_Type *uarte)
+{
+	nrf_uarte_shorts_enable(uarte, FRAME_TIMEOUT_SHORT_ACTIVE);
+}
+#endif
+
 static void rx_disable_finalize(const struct device *dev)
 {
 	const struct uarte_nrfx_config *cfg = dev->config;
@@ -896,7 +942,7 @@ static void rx_disable_finalize(const struct device *dev)
 	 * callback we avoid suspending/resuming the device.
 	 */
 	if (IS_ENABLED(CONFIG_PM_DEVICE_RUNTIME)) {
-		pm_device_runtime_put_async(dev, K_NO_WAIT);
+		pm_device_runtime_put(dev);
 	}
 }
 
@@ -919,6 +965,17 @@ static ALWAYS_INLINE void trigger_stoprx(const struct device *dev, bool force)
 	async_rx->stopped = force ? true : (async_rx->next_buf == NULL);
 	nrf_uarte_task_trigger(get_uarte_instance(dev), NRF_UARTE_TASK_STOPRX);
 }
+
+#ifdef UARTE_HAS_FRAME_TIMEOUT
+static ALWAYS_INLINE void trigger_rx_end(const struct device *dev)
+{
+#ifdef UARTE_HAS_DMAEND
+	nrf_uarte_task_trigger(get_uarte_instance(dev), NRF_UARTE_TASK_DMAEND);
+#else
+	trigger_stoprx(dev, false);
+#endif
+}
+#endif
 
 static int rx_disable(const struct device *dev, bool api)
 {
@@ -947,9 +1004,19 @@ static int rx_disable(const struct device *dev, bool api)
 	}
 #endif
 
+	async_rx->stoprx_deferred = false;
 	if (async_rx->next_buf != NULL) {
 		nrf_uarte_shorts_disable(uarte, NRF_UARTE_SHORT_ENDRX_STARTRX);
-		nrf_uarte_event_clear(uarte, NRF_UARTE_EVENT_RXSTARTED);
+		if (!IS_CBWT(dev) && nrf_uarte_event_check(uarte, NRF_UARTE_EVENT_ENDRX)) {
+			/* The short may have already started the next buffer. Stopping it now
+			 * would overwrite RX.AMOUNT before the pending ENDRX is processed.
+			 * RX remains active until that ISR runs, so ENDRX must be serviced
+			 * before the next buffer fills.
+			 */
+			async_rx->stoprx_deferred = true;
+		} else {
+			nrf_uarte_event_clear(uarte, NRF_UARTE_EVENT_RXSTARTED);
+		}
 	}
 
 	async_rx->enabled = false;
@@ -957,7 +1024,12 @@ static int rx_disable(const struct device *dev, bool api)
 		async_rx->discard_fifo = true;
 	}
 
-	trigger_stoprx(dev, true);
+#ifdef UARTE_HAS_FRAME_TIMEOUT
+	frame_timeout_shorts_disable(uarte);
+#endif
+	if (!async_rx->stoprx_deferred) {
+		trigger_stoprx(dev, true);
+	}
 	irq_unlock(key);
 
 	return 0;
@@ -1104,7 +1176,7 @@ static uint32_t fill_usr_buf(const struct device *dev, uint32_t len)
 	uint8_t *buf = cfg->bounce_buf[cbwt_data->bounce_idx];
 	uint32_t usr_rem = async_rx->buf_len - cbwt_data->usr_wr_off;
 	uint32_t bounce_rem = cbwt_data->bounce_limit - cbwt_data->bounce_off;
-	uint32_t cpy_len = MIN(bounce_rem, MIN(usr_rem, len));
+	uint32_t cpy_len = min3(bounce_rem, usr_rem, len);
 
 	__ASSERT(cpy_len + cbwt_data->bounce_off <= cfg->bounce_buf_len,
 		"Exceeding the buffer cpy_len:%d off:%d limit:%d",
@@ -1580,6 +1652,7 @@ static void cbwt_rx_enable(const struct device *dev, bool with_timeout)
 
 	atomic_or(&data->flags, UARTE_FLAG_RX_BUF_REQ);
 	nrf_uarte_task_trigger(cfg->uarte_regs, NRF_UARTE_TASK_STARTRX);
+	async_rx->enabled = true;
 	NRFX_IRQ_PENDING_SET(cfg->timer_irqn);
 }
 
@@ -1617,6 +1690,7 @@ static int count_byte_with_timer_common_init(const struct device *dev)
 
 	ret = nrfx_gppi_conn_alloc(evt, tsk, &async_rx->ppi_h);
 	if (ret < 0) {
+		LOG_ERR("GPPI allocation failed: %d", ret);
 		return ret;
 	}
 
@@ -1777,9 +1851,13 @@ static void notify_uart_rx_rdy(const struct device *dev, size_t len)
 #ifdef UARTE_HAS_FRAME_TIMEOUT
 static uint32_t us_to_bauds(uint32_t baudrate, int32_t timeout)
 {
-	uint64_t bauds = (uint64_t)baudrate * timeout / 1000000;
+	/* Divide baudrate by 1000 to avoid 64 bit division. This approach is not 100% accurate
+	 * but error is insignificant (within few bauds). Precise timeout my be more important
+	 * for higher baudrates but inaccuracy diminishes with higher baudrate.
+	 */
+	uint32_t bauds = ((baudrate / 1000) * timeout) / 1000;
 
-	return MIN((uint32_t)bauds, UARTE_FRAMETIMEOUT_COUNTERTOP_Msk);
+	return MIN(bauds, UARTE_FRAMETIMEOUT_COUNTERTOP_Msk);
 }
 #endif
 
@@ -1827,7 +1905,6 @@ static int uarte_nrfx_rx_enable(const struct device *dev, uint8_t *buf,
 		uint32_t baudrate = COND_CODE_1(CONFIG_UART_USE_RUNTIME_CONFIGURE,
 				(data->uart_config.baudrate), (cfg->baudrate));
 		nrf_uarte_frame_timeout_set(uarte, us_to_bauds(baudrate, timeout));
-		nrf_uarte_shorts_enable(uarte, NRF_UARTE_SHORT_FRAME_TIMEOUT_STOPRX);
 	}
 #endif
 
@@ -1847,6 +1924,7 @@ static int uarte_nrfx_rx_enable(const struct device *dev, uint8_t *buf,
 	async_rx->offset = 0;
 	async_rx->next_buf = NULL;
 	async_rx->next_buf_len = 0;
+	async_rx->stoprx_deferred = false;
 
 	if (IS_ENABLED(CONFIG_PM_DEVICE_RUNTIME)) {
 		pm_device_runtime_get(dev);
@@ -1923,6 +2001,12 @@ static int uarte_nrfx_rx_enable(const struct device *dev, uint8_t *buf,
 		NRF_UARTE_INT_ERROR_MASK |
 		NRF_UARTE_INT_RXTO_MASK;
 
+#ifdef UARTE_HAS_FRAME_TIMEOUT
+	if (with_timeout) {
+		/* Arm the short only after all paths that can return without starting RX. */
+		frame_timeout_shorts_enable(uarte);
+	}
+#endif
 	nrf_uarte_int_enable(uarte, rx_int_mask);
 	async_rx->enabled = true;
 	nrf_uarte_task_trigger(uarte, NRF_UARTE_TASK_STARTRX);
@@ -1939,7 +2023,7 @@ static int uarte_nrfx_rx_buf_rsp(const struct device *dev, uint8_t *buf,
 	NRF_UARTE_Type *uarte = get_uarte_instance(dev);
 	unsigned int key = irq_lock();
 
-	if (async_rx->buf == NULL) {
+	if (!async_rx->enabled || async_rx->buf == NULL) {
 		err = -EACCES;
 	} else if (async_rx->next_buf == NULL) {
 #ifdef CONFIG_HAS_NORDIC_DMM
@@ -1949,6 +2033,7 @@ static int uarte_nrfx_rx_buf_rsp(const struct device *dev, uint8_t *buf,
 
 			err = dmm_buffer_in_prepare(config->mem_reg, buf, len, (void **)&dma_buf);
 			if (err < 0) {
+				irq_unlock(key);
 				return err;
 			}
 			async_rx->next_usr_buf = buf;
@@ -2026,6 +2111,7 @@ static void rx_idle_line_handle(const struct device *dev)
 	irq_disable(cfg->uarte_irqn);
 
 	nrf_timer_task_trigger(cfg->timer_regs, NRF_TIMER_TASK_CAPTURE0);
+	nrf_barrier_rw();
 	len = nrf_timer_cc_get(cfg->timer_regs, 0) - async_rx->total_user_byte_cnt;
 	if ((len > 0) && ((len + async_rx->offset) < async_rx->buf_len)) {
 		notify_uart_rx_rdy(dev, len);
@@ -2050,7 +2136,13 @@ static void rx_timeout(struct k_timer *timer)
 {
 	const struct device *dev = k_timer_user_data_get(timer);
 	NRF_UARTE_Type *uarte = get_uarte_instance(dev);
+	struct uarte_nrfx_data *data = dev->data;
+	struct uarte_async_rx *async_rx = &data->async->rx;
 
+	if (!async_rx->enabled) {
+		/* RX is already disabled and timer expired while RX was being disabled. */
+		return;
+	}
 #ifdef UARTE_HAS_FRAME_TIMEOUT
 #ifdef CONFIG_UARTE_NRFX_UARTE_COUNT_BYTES_WITH_TIMER
 	if (IS_CBWT(dev)) {
@@ -2059,8 +2151,6 @@ static void rx_timeout(struct k_timer *timer)
 	}
 #endif
 
-	struct uarte_nrfx_data *data = dev->data;
-	struct uarte_async_rx *async_rx = &data->async->rx;
 	bool rxdrdy = nrf_uarte_event_check(uarte, NRF_UARTE_EVENT_RXDRDY);
 
 	if (IS_ENABLED(RX_FRAMETIMEOUT_WORKAROUND) &&
@@ -2071,16 +2161,13 @@ static void rx_timeout(struct k_timer *timer)
 		}
 	} else {
 		if (!rxdrdy) {
-			trigger_stoprx(dev, false);
 			k_timer_stop(timer);
+			trigger_rx_end(dev);
 		}
 	}
 
 	return;
 #else /* UARTE_HAS_FRAME_TIMEOUT */
-	struct uarte_nrfx_data *data = dev->data;
-	struct uarte_async_rx *async_rx = &data->async->rx;
-
 	if (nrf_uarte_event_check(uarte, NRF_UARTE_EVENT_RXDRDY)) {
 		nrf_uarte_event_clear(uarte, NRF_UARTE_EVENT_RXDRDY);
 		async_rx->idle_cnt = 0;
@@ -2216,7 +2303,9 @@ static void endrx_isr(const struct device *dev, bool rxstarted, bool rxto)
 			nrf_uarte_shorts_disable(uarte, NRF_UARTE_SHORT_ENDRX_STARTRX);
 
 			/* If RXSTARTED is not set then it means that second buffer was
-			 * provided not on time.
+			 * provided not on time. RXSTARTED means that ENDRX_STARTRX
+			 * synchronously started the next DMA. The frame timeout workaround
+			 * is needed only for the delayed software STARTRX below.
 			 */
 			if (!rxstarted && !rxto) {
 				nrf_uarte_task_trigger(uarte, NRF_UARTE_TASK_STARTRX);
@@ -2335,15 +2424,15 @@ static void rxto_isr(const struct device *dev)
 	}
 
 	NRF_UARTE_Type *uarte = get_uarte_instance(dev);
+#ifdef UARTE_HAS_FRAME_TIMEOUT
+	frame_timeout_shorts_disable(uarte);
+#endif
 	if (IS_ENABLED(CONFIG_HAS_HW_NRF_UARTE120) && (config->flags & UARTE_CFG_FLAG_CACHEABLE)) {
 		/* Spurious RXTO event was seen on fast instance (UARTE120) thus
 		 * RXTO interrupt is kept enabled only when RX is active.
 		 */
 		nrf_uarte_int_disable(uarte, NRF_UARTE_INT_RXTO_MASK);
 	}
-#ifdef UARTE_HAS_FRAME_TIMEOUT
-	nrf_uarte_shorts_disable(uarte, NRF_UARTE_SHORT_FRAME_TIMEOUT_STOPRX);
-#endif
 	nrf_uarte_event_clear(uarte, NRF_UARTE_EVENT_RXDRDY);
 	rx_disable_finalize(dev);
 }
@@ -2363,7 +2452,7 @@ static void txstopped_isr(const struct device *dev)
 	if (IS_ENABLED(CONFIG_PM_DEVICE_RUNTIME)) {
 		nrf_uarte_int_disable(uarte, NRF_UARTE_INT_TXSTOPPED_MASK);
 		if (data->flags & UARTE_FLAG_POLL_OUT) {
-			pm_device_runtime_put_async(dev, K_NO_WAIT);
+			pm_device_runtime_put(dev);
 			data->flags &= ~UARTE_FLAG_POLL_OUT;
 		}
 	} else if (LOW_POWER_ENABLED(config)) {
@@ -2429,7 +2518,7 @@ static void txstopped_isr(const struct device *dev)
 	user_callback(dev, &evt);
 
 	if (IS_ENABLED(CONFIG_PM_DEVICE_RUNTIME)) {
-		pm_device_runtime_put_async(dev, K_NO_WAIT);
+		pm_device_runtime_put(dev);
 	}
 }
 
@@ -2437,7 +2526,12 @@ static void rxdrdy_isr(const struct device *dev)
 {
 	struct uarte_nrfx_data *data = dev->data;
 	NRF_UARTE_Type *uarte = get_uarte_instance(dev);
+	struct uarte_async_rx *async_rx = &data->async->rx;
 
+	if (!async_rx->enabled) {
+		/* RX is already being disabled, ignore the interrupt. */
+		return;
+	}
 	data->async->rx.idle_cnt = 0;
 	k_timer_start(&data->async->rx.timer, data->async->rx.timeout, data->async->rx.timeout);
 	nrf_uarte_int_disable(uarte, NRF_UARTE_INT_RXDRDY_MASK);
@@ -2462,10 +2556,11 @@ static void uarte_nrfx_isr_async(const void *arg)
 	struct uarte_async_rx *async_rx = &data->async->rx;
 	uint32_t imask = nrf_uarte_int_enable_check(uarte, UINT32_MAX);
 	bool rxto, endrx, rxstarted, rxdrdy, error;
+	bool endrx_processed = false;
 
-#ifdef UARTE_HAS_FRAME_TIMEOUT
-	/* Frame timeout short may also trigger RX stopping. Detect that case to set
-	 * the flag that RXTO is expected.
+#if defined(UARTE_HAS_FRAME_TIMEOUT) && !defined(UARTE_HAS_DMAEND)
+	/* The frame timeout short triggers STOPRX. Detect that case to set the flag
+	 * that RXTO is expected.
 	 */
 	if (!IS_CBWT(dev) &&
 	    event_check_clear(uarte, NRF_UARTE_EVENT_FRAME_TIMEOUT,
@@ -2500,15 +2595,25 @@ static void uarte_nrfx_isr_async(const void *arg)
 			nrf_uarte_event_clear(uarte, NRF_UARTE_EVENT_ENDRX);
 		}
 		endrx_isr(dev, rxstarted, rxto);
+		endrx_processed = true;
 		endrx = false;
 	}
 
-	if (rxstarted) {
+	if (rxstarted && async_rx->enabled) {
 		rxstarted_isr(dev);
 	}
 
 	if (endrx) {
 		endrx_isr(dev, false, false);
+		endrx_processed = true;
+	}
+
+	if (async_rx->stoprx_deferred && endrx_processed) {
+		/* RX.AMOUNT for the previous buffer has now been consumed. It is safe to
+		 * stop the buffer started by ENDRX_STARTRX.
+		 */
+		async_rx->stoprx_deferred = false;
+		trigger_stoprx(dev, true);
 	}
 
 	/* If RXTO is set, check also if STOPRX was triggered as there are cases where RXTO
@@ -2847,12 +2952,6 @@ static int uarte_nrfx_irq_is_pending(const struct device *dev)
 		 uarte_nrfx_irq_rx_ready(dev)));
 }
 
-/** Interrupt driven interrupt update function */
-static int uarte_nrfx_irq_update(const struct device *dev)
-{
-	return 1;
-}
-
 /** Set the callback function */
 static void uarte_nrfx_irq_callback_set(const struct device *dev,
 					uart_irq_callback_user_data_t cb,
@@ -2894,7 +2993,6 @@ static DEVICE_API(uart, uart_nrfx_uarte_driver_api) = {
 	.irq_err_enable		= uarte_nrfx_irq_err_enable,
 	.irq_err_disable	= uarte_nrfx_irq_err_disable,
 	.irq_is_pending		= uarte_nrfx_irq_is_pending,
-	.irq_update		= uarte_nrfx_irq_update,
 	.irq_callback_set	= uarte_nrfx_irq_callback_set,
 #endif /* UARTE_INTERRUPT_DRIVEN */
 };
@@ -2962,9 +3060,39 @@ static void wait_for_tx_stopped(const struct device *dev)
 	}
 }
 
+#ifdef CONFIG_UART_NRFX_UARTE_HFXO_ON_ACTIVE
+static void uarte_hfxo_active(struct onoff_manager *mgr,
+		    struct onoff_client *cli,
+		    uint32_t state,
+		    int res)
+{
+	struct uarte_nrfx_data *data = CONTAINER_OF(cli, struct uarte_nrfx_data, hfxo_client);
+
+	k_sem_give(&data->hfxo_ready);
+}
+#endif
+
 static void uarte_pm_resume(const struct device *dev)
 {
 	const struct uarte_nrfx_config *cfg = dev->config;
+
+#ifdef CONFIG_UART_NRFX_UARTE_HFXO_ON_ACTIVE
+	struct onoff_manager *mgr = z_nrf_clock_control_get_onoff(CLOCK_CONTROL_NRF_SUBSYS_HF);
+	struct uarte_nrfx_data *data = dev->data;
+	bool isr_mode = k_is_in_isr() || k_is_pre_kernel();
+	int err;
+
+	k_sem_reset(&data->hfxo_ready);
+	sys_notify_init_callback(&data->hfxo_client.notify, uarte_hfxo_active);
+	err = onoff_request(mgr, &data->hfxo_client);
+	__ASSERT_NO_MSG(err >= 0);
+
+	/* Don't wait for the HFXO if in an ISR or pre-kernel context */
+	if (!isr_mode) {
+		err = k_sem_take(&data->hfxo_ready, K_FOREVER);
+		__ASSERT_NO_MSG(err == 0);
+	}
+#endif
 
 	if (IS_ENABLED(CONFIG_PM_DEVICE_RUNTIME) || !LOW_POWER_ENABLED(cfg)) {
 		uarte_periph_enable(dev);
@@ -2976,6 +3104,7 @@ static int uarte_pm_suspend(const struct device *dev)
 	NRF_UARTE_Type *uarte = get_uarte_instance(dev);
 	const struct uarte_nrfx_config *cfg = dev->config;
 	struct uarte_nrfx_data *data = dev->data;
+	int err;
 
 	(void)data;
 
@@ -3036,7 +3165,18 @@ static int uarte_pm_suspend(const struct device *dev)
 	}
 
 	nrf_uarte_disable(uarte);
-	return pinctrl_apply_state(cfg->pcfg, PINCTRL_STATE_SLEEP);
+	err = pinctrl_apply_state(cfg->pcfg, PINCTRL_STATE_SLEEP);
+
+#ifdef CONFIG_UART_NRFX_UARTE_HFXO_ON_ACTIVE
+	struct onoff_manager *mgr = z_nrf_clock_control_get_onoff(CLOCK_CONTROL_NRF_SUBSYS_HF);
+	int onoff_err;
+
+	sys_notify_init_callback(&data->hfxo_client.notify, uarte_hfxo_active);
+	onoff_err = onoff_cancel_or_release(mgr, &data->hfxo_client);
+	__ASSERT_NO_MSG(onoff_err >= 0);
+#endif
+
+	return err;
 }
 
 static int uarte_nrfx_pm_action(const struct device *dev, enum pm_device_action action)
@@ -3106,8 +3246,9 @@ static int uarte_tx_path_init(const struct device *dev)
 static int uarte_instance_init(const struct device *dev,
 			       uint8_t interrupts_active)
 {
-	int err;
+	__maybe_unused struct uarte_nrfx_data *data = dev->data;
 	const struct uarte_nrfx_config *cfg = dev->config;
+	int err;
 
 #if defined(CONFIG_SOC_SERIES_BSIM_NRFXX)
 	/* For simulation the DT provided peripheral address needs to be corrected */
@@ -3137,9 +3278,11 @@ static int uarte_instance_init(const struct device *dev,
 	nrf_uarte_configure(uarte, &cfg->hw_config);
 #endif
 
-#ifdef UARTE_ANY_ASYNC
-	struct uarte_nrfx_data *data = dev->data;
+#ifdef CONFIG_UART_NRFX_UARTE_HFXO_ON_ACTIVE
+	k_sem_init(&data->hfxo_ready, 0, 1);
+#endif
 
+#ifdef UARTE_ANY_ASYNC
 	if (data->async) {
 		err = uarte_async_init(dev);
 		if (err < 0) {
@@ -3172,17 +3315,28 @@ static int uarte_instance_deinit(const struct device *dev)
 
 #define UARTE_TIMER_IRQ_PRIO(idx) DT_IRQ(DT_PHANDLE(UARTE(idx), timer), priority)
 
-#define UARTE_COUNT_BYTES_WITH_TIMER_COMMON_CONFIG(idx)						\
-	.timer_regs = COND_CODE_1(UARTE_HAS_PROP(idx, timer),					\
-		(UARTE_TIMER_REG(DT_PHANDLE(UARTE(idx), timer))),				\
-		(COND_CODE_1(CONFIG_UART_##idx##_NRF_HW_ASYNC,					\
-			     (UARTE_TIMER_REG(UARTE_TIMER_NODE(idx))),				\
-			     (NULL)))),								\
+#define UARTE_IS_CBWT(idx)                                                         \
+	UTIL_AND(IS_ENABLED(CONFIG_UART_##idx##_COUNT_BYTES_WITH_TIMER),           \
+		 IS_ENABLED(CONFIG_UARTE_NRFX_UARTE_COUNT_BYTES_WITH_TIMER))
+
+#define UARTE_IS_CBWT_LEGACY(idx)                                                  \
+	UTIL_AND(IS_ENABLED(CONFIG_UART_##idx##_COUNT_BYTES_WITH_TIMER_LEGACY),    \
+		 IS_ENABLED(CONFIG_UARTE_NRFX_UARTE_COUNT_BYTES_WITH_TIMER_LEGACY))
+
+#define UARTE_USE_TIMER_PROP(idx)                                                  \
+	COND_CODE_1(UTIL_OR(UARTE_IS_CBWT(idx), UARTE_IS_CBWT_LEGACY(idx)),        \
+		    (UARTE_HAS_PROP(idx, timer)), (0))
+
+#define UARTE_COUNT_BYTES_WITH_TIMER_COMMON_CONFIG(idx)                            \
+	.timer_regs = COND_CODE_1(UARTE_USE_TIMER_PROP(idx),                       \
+		(UARTE_TIMER_REG(DT_PHANDLE(UARTE(idx), timer))),                  \
+		(COND_CODE_1(CONFIG_UART_##idx##_NRF_HW_ASYNC,                     \
+			(UARTE_TIMER_REG(UARTE_TIMER_NODE(idx))),                  \
+			(NULL)))),                                                 \
 	.uarte_irqn = DT_IRQN(UARTE(idx)),
 
-
 #define UARTE_COUNT_BYTES_WITH_TIMER_CONFIG(idx)					\
-	IF_ENABLED(UARTE_HAS_PROP(idx, timer),						\
+	IF_ENABLED(UARTE_IS_CBWT(idx),							\
 		(.timer_irqn = UARTE_TIMER_IRQN(idx),					\
 		 .bounce_buf = {							\
 			uart##idx##_bounce_buf,						\
@@ -3190,15 +3344,14 @@ static int uarte_instance_deinit(const struct device *dev)
 		 },									\
 		 .bounce_buf_len = sizeof(uart##idx##_bounce_buf) / 2,			\
 		 .bounce_buf_swap_len = UARTE_BUF_SWAP_LEN(sizeof(uart##idx##_bounce_buf) / 2,\
-				UARTE_US_TO_BYTES(UARTE_PROP(idx, current_speed))),	\
+				UARTE_PROP(idx, current_speed)),	\
 		 .cbwt_data = &uart##idx##_bounce_data,))
 
 #define UARTE_COUNT_BYTES_WITH_TIMER_VALIDATE_CONFIG(idx) \
 	__ASSERT_NO_MSG(UARTE_TIMER_IRQ_PRIO(idx) == DT_IRQ(UARTE(idx), priority))
 
 #define UARTE_TIMER_IRQ_CONNECT(idx, func)						\
-	IF_ENABLED(UTIL_AND(IS_ENABLED(CONFIG_UARTE_NRFX_UARTE_COUNT_BYTES_WITH_TIMER),	\
-			    UARTE_HAS_PROP(idx, timer)),				\
+	IF_ENABLED(UARTE_IS_CBWT(idx),							\
 		(UARTE_COUNT_BYTES_WITH_TIMER_VALIDATE_CONFIG(idx);			\
 		 IRQ_CONNECT(UARTE_TIMER_IRQN(idx), UARTE_TIMER_IRQ_PRIO(idx), func,	\
 			     DEVICE_DT_GET(UARTE(idx)), 0);				\
@@ -3206,8 +3359,7 @@ static int uarte_instance_deinit(const struct device *dev)
 
 /* Macro sets flag to indicate that uart use different interrupt priority than the system clock. */
 #define UARTE_HAS_VAR_PRIO(idx)									\
-	COND_CODE_1(UTIL_AND(IS_ENABLED(CONFIG_UARTE_NRFX_UARTE_COUNT_BYTES_WITH_TIMER),	\
-			    UARTE_HAS_PROP(idx, timer)),					\
+	COND_CODE_1(UARTE_IS_CBWT(idx),								\
 		   (((DT_IRQ(UARTE(idx), priority) != DT_IRQ(DT_NODELABEL(grtc), priority)) ?	\
 		    UARTE_CFG_FLAG_VAR_IRQ : 0)), (0))
 
@@ -3340,14 +3492,42 @@ static int uarte_instance_deinit(const struct device *dev)
 		)							       \
 	)
 
+/* If UARTE instance is using GPPI during the initialization and GPPI is using
+ * Ironside then that instance needs to be initialized once Ironside and GPPI is
+ * ready. GPPI is initialized with Ironside priority +1 so UARTE instance
+ * is initialized just after that.
+ *
+ * Macro determines if delayed initialization needs to be applied.
+ */
+#define UARTE_INIT_AFTER_GPPI(idx)							\
+	COND_CODE_1(UARTE_IS_CBWT(idx),							\
+		    (UTIL_OR(IS_ENABLED(CONFIG_GPPI_EXT_ALLOCATOR_CLI),			\
+			     UTIL_AND(IS_ENABLED(CONFIG_NRFX_GPPI_SD2PPI_GLOBAL),	\
+				      IS_ENABLED(CONFIG_IRONSIDE_SE_CALL)))), (0))
+
+/* Init phase is delayed to POST_KERNEL if it relies on Ironside+GPPI being ready. */
+#define UARTE_INIT_PHASE(idx)						       \
+	COND_CODE_1(UARTE_INIT_AFTER_GPPI(idx), (POST_KERNEL), (PRE_KERNEL_1))
+
+#define UARTE_INIT_BASE_PRIO COND_CODE_1(CONFIG_GPPI_EXT_ALLOCATOR_CLI,			\
+			(UTIL_INC(UTIL_INC(CONFIG_IPC_SERVICE_REG_BACKEND_PRIORITY))),	\
+			(UTIL_INC(UTIL_INC(CONFIG_IRONSIDE_SE_CALL_INIT_PRIORITY))))
+
+/* If delayed initialization is used then init priority is derived from Ironside
+ * communication initialization priority or GPPI external allocator backend priority.
+ */
+#define UARTE_INIT_PRIO(idx)								\
+	COND_CODE_1(UARTE_INIT_AFTER_GPPI(idx),						\
+		   (UARTE_INIT_BASE_PRIO),						\
+		   (CONFIG_SERIAL_INIT_PRIORITY))
+
 #define UART_NRF_UARTE_DEVICE(idx)					       \
 	NRF_DT_CHECK_NODE_HAS_PINCTRL_SLEEP(UARTE(idx));		       \
 	NRF_DT_CHECK_NODE_HAS_REQUIRED_MEMORY_REGIONS(UARTE(idx));	       \
 	UARTE_INT_DRIVEN(idx);						       \
 	PINCTRL_DT_DEFINE(UARTE(idx));					       \
 	IF_ENABLED(CONFIG_UART_##idx##_ASYNC, (				       \
-		IF_ENABLED(UTIL_AND(IS_ENABLED(CONFIG_UARTE_NRFX_UARTE_COUNT_BYTES_WITH_TIMER), \
-			   UARTE_HAS_PROP(idx, timer)),			       \
+		IF_ENABLED(UARTE_IS_CBWT(idx),				       \
 		(static uint8_t uart##idx##_bounce_buf[CONFIG_UART_NRFX_UARTE_BOUNCE_BUF_LEN] \
 			DMM_MEMORY_SECTION(UARTE(idx));			       \
 		static struct uarte_async_rx_cbwt uart##idx##_bounce_data;     \
@@ -3422,8 +3602,8 @@ static int uarte_instance_deinit(const struct device *dev)
 		      PM_DEVICE_DT_GET(UARTE(idx)),			       \
 		      &uarte_##idx##_data,				       \
 		      &uarte_##idx##z_config,				       \
-		      PRE_KERNEL_1,					       \
-		      CONFIG_SERIAL_INIT_PRIORITY,			       \
+		      UARTE_INIT_PHASE(idx),				       \
+		      UARTE_INIT_PRIO(idx),				       \
 		      &uart_nrfx_uarte_driver_api)
 
 #define UARTE_INT_DRIVEN(idx)						       \

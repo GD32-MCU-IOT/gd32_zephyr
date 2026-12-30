@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025 GigaDevice Semiconductor Inc.
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -21,10 +21,12 @@
 
 	leds {
 		compatible = "gpio-leds";
+
 		led0: led0 {
 			gpios = <&gpioa 15 GPIO_ACTIVE_HIGH>;
 			label = "LED1";
 		};
+
 		led1: led1 {
 			gpios = <&gpiod 1 GPIO_ACTIVE_HIGH>;
 			label = "LED2";
@@ -37,6 +39,10 @@
 };
 
 &gpioa {
+	status = "okay";
+};
+
+&gpiod {
 	status = "okay";
 };
 

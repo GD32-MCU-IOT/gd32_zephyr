@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from collections import deque
@@ -29,7 +30,7 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
 from packaging import version
 from twisterlib.cmakecache import CMakeCache
-from twisterlib.constants import canonical_zephyr_base
+from twisterlib.constants import SIM_PROGRAM_CMAKE_VARS, canonical_zephyr_base
 from twisterlib.error import (
     BuildError,
     ConfigurationError,
@@ -48,14 +49,21 @@ if version.parse(elftools.__version__) < version.parse('0.24'):
 
 # Job server only works on Linux for now.
 if sys.platform == 'linux':
-    from twisterlib.jobserver import GNUMakeJobClient, GNUMakeJobServer, JobClient
+    from twisterlib.jobserver import (
+        GNUMakeJobClient,
+        GNUMakeJobServer,
+        JobClient,
+        fifo_supported,
+    )
 
 from domains import Domains
 from twisterlib.coverage import run_coverage_instance
 from twisterlib.environment import TwisterEnv
-from twisterlib.harness import Ctest, HarnessImporter, Pytest
+from twisterlib.harness import Harness, HarnessImporter
 from twisterlib.log_helper import log_command
 from twisterlib.platform import Platform
+from twisterlib.runmonitor import console_ui_active, make_event
+from twisterlib.sidecars import SidecarImporter
 from twisterlib.testinstance import TestInstance
 from twisterlib.testplan import change_skip_to_error_if_integration
 from twisterlib.testsuite import TestSuite
@@ -75,81 +83,128 @@ from anytree import Node, RenderTree
 
 logger = logging.getLogger('twister')
 
+# Instance reason set when a pipeline stage assigns an illegal TwisterStatus
+# (StatusAttributeError). Shared by every stage handler in ProjectBuilder.process.
+INCORRECT_STATUS_REASON = 'Incorrect status assignment'
+# Instance reason set when CMake dt/kconfig filtering excludes an instance.
+RUNTIME_FILTER_REASON = 'runtime filter'
+
+
+class AtomicCounter:
+    '''Data descriptor for a lock-protected multiprocessing counter.
+
+    Reading, writing and incrementing all take the backing Value's lock so
+    the counter is safe to share across the ProjectBuilder worker processes.
+    The Value itself is created eagerly by ExecutionCounter.__init__ (before
+    the object is forked into workers) and stored on the instance under a
+    private, underscore-prefixed name.
+    '''
+    def __set_name__(self, owner, name):
+        self.attr = '_' + name
+
+    def _value(self, obj):
+        return getattr(obj, self.attr)
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return self
+        value = self._value(obj)
+        with value.get_lock():
+            return value.value
+
+    def __set__(self, obj, value):
+        shared = self._value(obj)
+        with shared.get_lock():
+            shared.value = value
+
+    def increment(self, obj, by=1):
+        shared = self._value(obj)
+        with shared.get_lock():
+            shared.value += by
+
 
 class ExecutionCounter:
+    '''
+    Most of the stats are at test instance level
+    Except that case statistics are for cases of ALL test instances
+
+    total = yaml test scenarios * applicable platforms
+    done := instances that reached report_out stage of the pipeline
+    done = filtered_configs + passed + failed + error
+    completed = done - filtered_static
+    filtered_configs = filtered_runtime + filtered_static
+
+    pass rate = passed / (total - filtered_configs)
+    case pass rate = passed_cases / (cases - filtered_cases - skipped_cases)
+
+    Every counter below is an AtomicCounter descriptor. In addition to the
+    locked attribute (``results.passed``, ``results.passed = n``) each one
+    exposes a ``<name>_increment(value=1)`` method, synthesised on demand by
+    __getattr__.
+    '''
+    # instances that go through the pipeline, updated by report_out()
+    done = AtomicCounter()
+    iteration = AtomicCounter()
+    # instances that actually executed and passed, updated by report_out()
+    passed = AtomicCounter()
+    # instances that are built but not runnable, updated by report_out()
+    notrun = AtomicCounter()
+    # static filter + runtime filter + build skipped,
+    # updated by update_counting_before_pipeline() and report_out()
+    filtered_configs = AtomicCounter()
+    # cmake filter + build skipped, updated by report_out()
+    filtered_runtime = AtomicCounter()
+    # static filtered at yaml parsing time,
+    # updated by update_counting_before_pipeline()
+    filtered_static = AtomicCounter()
+    # updated by report_out() in pipeline
+    error = AtomicCounter()
+    failed = AtomicCounter()
+    skipped = AtomicCounter()
+    # initialized to number of test instances
+    total = AtomicCounter()
+
+    #######################################
+    # TestCase counters for all instances #
+    #######################################
+    # updated in report_out
+    cases = AtomicCounter()
+    # updated by update_counting_before_pipeline() and report_out()
+    skipped_cases = AtomicCounter()
+    filtered_cases = AtomicCounter()
+    # updated by report_out() in pipeline
+    passed_cases = AtomicCounter()
+    notrun_cases = AtomicCounter()
+    failed_cases = AtomicCounter()
+    error_cases = AtomicCounter()
+    blocked_cases = AtomicCounter()
+    # Incorrect statuses
+    none_cases = AtomicCounter()
+    started_cases = AtomicCounter()
+
+    warnings = AtomicCounter()
+
     def __init__(self, total=0):
-        '''
-        Most of the stats are at test instance level
-        Except that case statistics are for cases of ALL test instances
-
-        total = yaml test scenarios * applicable platforms
-        done := instances that reached report_out stage of the pipeline
-        done = filtered_configs + passed + failed + error
-        completed = done - filtered_static
-        filtered_configs = filtered_runtime + filtered_static
-
-        pass rate = passed / (total - filtered_configs)
-        case pass rate = passed_cases / (cases - filtered_cases - skipped_cases)
-        '''
-        # instances that go through the pipeline
-        # updated by report_out()
-        self._done = Value('i', 0)
-
-        # iteration
-        self._iteration = Value('i', 0)
-
-        # instances that actually executed and passed
-        # updated by report_out()
-        self._passed = Value('i', 0)
-
-        # instances that are built but not runnable
-        # updated by report_out()
-        self._notrun = Value('i', 0)
-
-        # static filter + runtime filter + build skipped
-        # updated by update_counting_before_pipeline() and report_out()
-        self._filtered_configs = Value('i', 0)
-
-        # cmake filter + build skipped
-        # updated by report_out()
-        self._filtered_runtime = Value('i', 0)
-
-        # static filtered at yaml parsing time
-        # updated by update_counting_before_pipeline()
-        self._filtered_static = Value('i', 0)
-
-        # updated by report_out() in pipeline
-        self._error = Value('i', 0)
-        self._failed = Value('i', 0)
-        self._skipped = Value('i', 0)
-
-        # initialized to number of test instances
-        self._total = Value('i', total)
-
-        #######################################
-        # TestCase counters for all instances #
-        #######################################
-        # updated in report_out
-        self._cases = Value('i', 0)
-
-        # updated by update_counting_before_pipeline() and report_out()
-        self._skipped_cases = Value('i', 0)
-        self._filtered_cases = Value('i', 0)
-
-        # updated by report_out() in pipeline
-        self._passed_cases = Value('i', 0)
-        self._notrun_cases = Value('i', 0)
-        self._failed_cases = Value('i', 0)
-        self._error_cases = Value('i', 0)
-        self._blocked_cases = Value('i', 0)
-
-        # Incorrect statuses
-        self._none_cases = Value('i', 0)
-        self._started_cases = Value('i', 0)
-
-        self._warnings = Value('i', 0)
-
+        # Create every counter's shared Value eagerly, before this object is
+        # forked into worker processes, so all processes share the same memory.
+        for descriptor in type(self).__dict__.values():
+            if isinstance(descriptor, AtomicCounter):
+                setattr(self, descriptor.attr, Value('i', 0))
+        self.total = total
         self.lock = Lock()
+
+    def __getattr__(self, name):
+        # Synthesise `<counter>_increment(value=1)` for each AtomicCounter.
+        # __getattr__ only fires for attributes not found normally, so this
+        # never shadows the descriptors or real methods above.
+        suffix = '_increment'
+        if name.endswith(suffix):
+            descriptor = type(self).__dict__.get(name[:-len(suffix)])
+            if isinstance(descriptor, AtomicCounter):
+                return lambda value=1: descriptor.increment(self, value)
+        raise AttributeError(
+            f"{type(self).__name__!r} object has no attribute {name!r}"
+        )
 
     @staticmethod
     def _find_number_length(n):
@@ -209,313 +264,6 @@ class ExecutionCounter:
         for pre, _, node in RenderTree(root):
             print(f"{pre}{node.name}")
 
-    @property
-    def warnings(self):
-        with self._warnings.get_lock():
-            return self._warnings.value
-
-    @warnings.setter
-    def warnings(self, value):
-        with self._warnings.get_lock():
-            self._warnings.value = value
-
-    def warnings_increment(self, value=1):
-        with self._warnings.get_lock():
-            self._warnings.value += value
-
-    @property
-    def cases(self):
-        with self._cases.get_lock():
-            return self._cases.value
-
-    @cases.setter
-    def cases(self, value):
-        with self._cases.get_lock():
-            self._cases.value = value
-
-    def cases_increment(self, value=1):
-        with self._cases.get_lock():
-            self._cases.value += value
-
-    @property
-    def skipped_cases(self):
-        with self._skipped_cases.get_lock():
-            return self._skipped_cases.value
-
-    @skipped_cases.setter
-    def skipped_cases(self, value):
-        with self._skipped_cases.get_lock():
-            self._skipped_cases.value = value
-
-    def skipped_cases_increment(self, value=1):
-        with self._skipped_cases.get_lock():
-            self._skipped_cases.value += value
-
-    @property
-    def filtered_cases(self):
-        with self._filtered_cases.get_lock():
-            return self._filtered_cases.value
-
-    @filtered_cases.setter
-    def filtered_cases(self, value):
-        with self._filtered_cases.get_lock():
-            self._filtered_cases.value = value
-
-    def filtered_cases_increment(self, value=1):
-        with self._filtered_cases.get_lock():
-            self._filtered_cases.value += value
-
-    @property
-    def passed_cases(self):
-        with self._passed_cases.get_lock():
-            return self._passed_cases.value
-
-    @passed_cases.setter
-    def passed_cases(self, value):
-        with self._passed_cases.get_lock():
-            self._passed_cases.value = value
-
-    def passed_cases_increment(self, value=1):
-        with self._passed_cases.get_lock():
-            self._passed_cases.value += value
-
-    @property
-    def notrun_cases(self):
-        with self._notrun_cases.get_lock():
-            return self._notrun_cases.value
-
-    @notrun_cases.setter
-    def notrun_cases(self, value):
-        with self._notrun.get_lock():
-            self._notrun.value = value
-
-    def notrun_cases_increment(self, value=1):
-        with self._notrun_cases.get_lock():
-            self._notrun_cases.value += value
-
-    @property
-    def failed_cases(self):
-        with self._failed_cases.get_lock():
-            return self._failed_cases.value
-
-    @failed_cases.setter
-    def failed_cases(self, value):
-        with self._failed_cases.get_lock():
-            self._failed_cases.value = value
-
-    def failed_cases_increment(self, value=1):
-        with self._failed_cases.get_lock():
-            self._failed_cases.value += value
-
-    @property
-    def error_cases(self):
-        with self._error_cases.get_lock():
-            return self._error_cases.value
-
-    @error_cases.setter
-    def error_cases(self, value):
-        with self._error_cases.get_lock():
-            self._error_cases.value = value
-
-    def error_cases_increment(self, value=1):
-        with self._error_cases.get_lock():
-            self._error_cases.value += value
-
-    @property
-    def blocked_cases(self):
-        with self._blocked_cases.get_lock():
-            return self._blocked_cases.value
-
-    @blocked_cases.setter
-    def blocked_cases(self, value):
-        with self._blocked_cases.get_lock():
-            self._blocked_cases.value = value
-
-    def blocked_cases_increment(self, value=1):
-        with self._blocked_cases.get_lock():
-            self._blocked_cases.value += value
-
-    @property
-    def none_cases(self):
-        with self._none_cases.get_lock():
-            return self._none_cases.value
-
-    @none_cases.setter
-    def none_cases(self, value):
-        with self._none_cases.get_lock():
-            self._none_cases.value = value
-
-    def none_cases_increment(self, value=1):
-        with self._none_cases.get_lock():
-            self._none_cases.value += value
-
-    @property
-    def started_cases(self):
-        with self._started_cases.get_lock():
-            return self._started_cases.value
-
-    @started_cases.setter
-    def started_cases(self, value):
-        with self._started_cases.get_lock():
-            self._started_cases.value = value
-
-    def started_cases_increment(self, value=1):
-        with self._started_cases.get_lock():
-            self._started_cases.value += value
-
-    @property
-    def skipped(self):
-        with self._skipped.get_lock():
-            return self._skipped.value
-
-    @skipped.setter
-    def skipped(self, value):
-        with self._skipped.get_lock():
-            self._skipped.value = value
-
-    def skipped_increment(self, value=1):
-        with self._skipped.get_lock():
-            self._skipped.value += value
-
-    @property
-    def error(self):
-        with self._error.get_lock():
-            return self._error.value
-
-    @error.setter
-    def error(self, value):
-        with self._error.get_lock():
-            self._error.value = value
-
-    def error_increment(self, value=1):
-        with self._error.get_lock():
-            self._error.value += value
-
-    @property
-    def iteration(self):
-        with self._iteration.get_lock():
-            return self._iteration.value
-
-    @iteration.setter
-    def iteration(self, value):
-        with self._iteration.get_lock():
-            self._iteration.value = value
-
-    def iteration_increment(self, value=1):
-        with self._iteration.get_lock():
-            self._iteration.value += value
-
-    @property
-    def done(self):
-        with self._done.get_lock():
-            return self._done.value
-
-    @done.setter
-    def done(self, value):
-        with self._done.get_lock():
-            self._done.value = value
-
-    def done_increment(self, value=1):
-        with self._done.get_lock():
-            self._done.value += value
-
-    @property
-    def passed(self):
-        with self._passed.get_lock():
-            return self._passed.value
-
-    @passed.setter
-    def passed(self, value):
-        with self._passed.get_lock():
-            self._passed.value = value
-
-    def passed_increment(self, value=1):
-        with self._passed.get_lock():
-            self._passed.value += value
-
-    @property
-    def notrun(self):
-        with self._notrun.get_lock():
-            return self._notrun.value
-
-    @notrun.setter
-    def notrun(self, value):
-        with self._notrun.get_lock():
-            self._notrun.value = value
-
-    def notrun_increment(self, value=1):
-        with self._notrun.get_lock():
-            self._notrun.value += value
-
-    @property
-    def filtered_configs(self):
-        with self._filtered_configs.get_lock():
-            return self._filtered_configs.value
-
-    @filtered_configs.setter
-    def filtered_configs(self, value):
-        with self._filtered_configs.get_lock():
-            self._filtered_configs.value = value
-
-    def filtered_configs_increment(self, value=1):
-        with self._filtered_configs.get_lock():
-            self._filtered_configs.value += value
-
-    @property
-    def filtered_static(self):
-        with self._filtered_static.get_lock():
-            return self._filtered_static.value
-
-    @filtered_static.setter
-    def filtered_static(self, value):
-        with self._filtered_static.get_lock():
-            self._filtered_static.value = value
-
-    def filtered_static_increment(self, value=1):
-        with self._filtered_static.get_lock():
-            self._filtered_static.value += value
-
-    @property
-    def filtered_runtime(self):
-        with self._filtered_runtime.get_lock():
-            return self._filtered_runtime.value
-
-    @filtered_runtime.setter
-    def filtered_runtime(self, value):
-        with self._filtered_runtime.get_lock():
-            self._filtered_runtime.value = value
-
-    def filtered_runtime_increment(self, value=1):
-        with self._filtered_runtime.get_lock():
-            self._filtered_runtime.value += value
-
-    @property
-    def failed(self):
-        with self._failed.get_lock():
-            return self._failed.value
-
-    @failed.setter
-    def failed(self, value):
-        with self._failed.get_lock():
-            self._failed.value = value
-
-    def failed_increment(self, value=1):
-        with self._failed.get_lock():
-            self._failed.value += value
-
-    @property
-    def total(self):
-        with self._total.get_lock():
-            return self._total.value
-
-    @total.setter
-    def total(self, value):
-        with self._total.get_lock():
-            self._total.value = value
-
-    def total_increment(self, value=1):
-        with self._total.get_lock():
-            self._total.value += value
 
 class CMake:
     config_re = re.compile('(CONFIG_[A-Za-z0-9_]+)[=]\"?([^\"]*)\"?$')
@@ -614,7 +362,7 @@ class CMake:
             if log_msg:
                 pattern = (
                     r"region `(FLASH|ROM|RAM|ICCM|DCCM|SRAM|"
-                    r"dram\d_\d_seg|iram\d_\d_seg)' "
+                    r"dram\d_\d_seg|iram\d_\d_seg|sram\d_\d_seg)' "
                     "overflowed by"
                 )
                 overflow_found = re.findall(pattern, log_msg)
@@ -654,8 +402,10 @@ class CMake:
             gen_edt_args = ""
 
         warning_command = 'CONFIG_COMPILER_WARNINGS_AS_ERRORS'
+        kconfig_deprecation_command = 'CONFIG_DEPRECATED_KCONFIGS_AS_ERRORS'
         if self.instance.sysbuild:
             warning_command = 'SB_' + warning_command
+            kconfig_deprecation_command = 'SB_' + kconfig_deprecation_command
 
         logger.debug(f"Running cmake on {self.source_dir} for {self.platform.name}")
         cmake_args = [
@@ -663,6 +413,7 @@ class CMake:
             f'-DTC_RUNID={self.instance.run_id}',
             f'-DTC_NAME={self.instance.testsuite.name}',
             f'-D{warning_command}={warnings_as_errors}',
+            f'-D{kconfig_deprecation_command}={warnings_as_errors}',
             f'-DEXTRA_GEN_EDT_ARGS={gen_edt_args}',
             f'-G{self.env.generator}',
             f'-DPython3_EXECUTABLE={pathlib.Path(sys.executable).as_posix()}'
@@ -718,6 +469,24 @@ class CMake:
             cmd += cmake_filter_args
 
         kwargs = dict()
+
+        # A sidecar may need environment or extra CMake arguments for the
+        # configure step (e.g. the virtiofs sidecar injects a -chardev socket
+        # path into QEMU's flags; the net-tools sidecar bakes the host interface
+        # name and addresses). Ask it generically so the runner stays agnostic of
+        # any specific sidecar; an unknown name is reported later by the run stage.
+        try:
+            sidecar = SidecarImporter.get_sidecar(self.instance.sidecar)
+        except ValueError:
+            sidecar = None
+        if sidecar is not None:
+            sidecar.configure(self.instance)
+            sidecar_env = sidecar.cmake_env(self.build_dir)
+            if sidecar_env:
+                env = os.environ.copy()
+                env.update(sidecar_env)
+                kwargs['env'] = env
+            cmd += sidecar.cmake_args(self.build_dir)
 
         log_command(logger, "Calling cmake", cmd)
 
@@ -794,6 +563,10 @@ class FilterBuilder(CMake):
             logger.debug(f"Loaded sysbuild domain data from {domain_path}")
             self.instance.domains = domains
             domain_build = domains.get_default_domain().build_dir
+            if not os.path.isabs(domain_build):
+                domain_build = os.path.normpath(
+                    os.path.join(self.build_dir, domain_build)
+                )
             cmake_cache_path = os.path.join(domain_build, "CMakeCache.txt")
             defconfig_path = os.path.join(domain_build, "zephyr", ".config")
             edt_pickle = os.path.join(domain_build, "zephyr", "edt.pickle")
@@ -877,6 +650,14 @@ class FilterBuilder(CMake):
 
 class ProjectBuilder(FilterBuilder):
 
+    # Optional post-build checks, run when --post-build-checks is enabled.
+    # Each entry is the name of a bound method returning None on success or a
+    # human-readable reason string on failure. Extend the pipeline by adding a
+    # new method name here rather than modifying run_post_build_checks().
+    POST_BUILD_CHECKS = (
+        "check_no_nested_git_repos",
+    )
+
     def __init__(self, instance: TestInstance, env: TwisterEnv, jobserver, **kwargs):
         super().__init__(
             instance.testsuite,
@@ -896,10 +677,25 @@ class ProjectBuilder(FilterBuilder):
     def trace(self) -> bool:
         return self.options.verbose > 2
 
-    def log_info(self, filename, inline_logs, log_testcases=False):
+    def log_info(self, filename, inline_logs, log_only_failed=False):
         filename = os.path.abspath(os.path.realpath(filename))
         if inline_logs:
             logger.info(f"{filename:-^100}")
+
+            if log_only_failed:
+                any_found = False
+                for tc in self.instance.testcases:
+                    if not tc.reason:
+                        continue
+                    logger.error(
+                        f"\n{str(tc.name).center(100, '_')}\n"
+                        f"{tc.reason}\n"
+                        f"{100*'_'}\n"
+                        f"{tc.output}"
+                    )
+                    any_found = True
+                if any_found:
+                    return
 
             try:
                 with open(filename) as fp:
@@ -918,16 +714,6 @@ class ProjectBuilder(FilterBuilder):
 
             logger.info(f"{filename:-^100}")
 
-            if log_testcases:
-                for tc in self.instance.testcases:
-                    if not tc.reason:
-                        continue
-                    logger.info(
-                        f"\n{str(tc.name).center(100, '_')}\n"
-                        f"{tc.reason}\n"
-                        f"{100*'_'}\n"
-                        f"{tc.output}"
-                    )
         else:
             logger.error("see: " + Fore.YELLOW + filename + Fore.RESET)
 
@@ -938,14 +724,20 @@ class ProjectBuilder(FilterBuilder):
         b_log = f"{build_dir}/build.log"
         v_log = f"{build_dir}/valgrind.log"
         d_log = f"{build_dir}/device.log"
-        pytest_log = f"{build_dir}/twister_harness.log"
+        script_log = f"{build_dir}/twister_harness.log"
 
         if os.path.exists(v_log) and "Valgrind" in self.instance.reason:
             self.log_info(f"{v_log}", inline_logs)
-        elif os.path.exists(pytest_log) and os.path.getsize(pytest_log) > 0:
-            self.log_info(f"{pytest_log}", inline_logs, log_testcases=True)
+        elif os.path.exists(script_log) and os.path.getsize(script_log) > 0:
+            self.log_info(f"{script_log}", inline_logs, log_only_failed=True)
         elif os.path.exists(h_log) and os.path.getsize(h_log) > 0:
             self.log_info(f"{h_log}", inline_logs)
+            # What the process wrote to stderr (a loader or sanitizer
+            # message, QEMU refusing to start) explains a console log
+            # that stops short; show it with the console output like the
+            # JSON report does.
+            if os.path.exists(he_log) and os.path.getsize(he_log) > 0:
+                self.log_info(f"{he_log}", inline_logs)
         elif os.path.exists(he_log) and os.path.getsize(he_log) > 0:
             self.log_info(f"{he_log}", inline_logs)
         elif os.path.exists(d_log) and os.path.getsize(d_log) > 0:
@@ -966,270 +758,298 @@ class ProjectBuilder(FilterBuilder):
             logger.error(f"RuntimeError: {e}")
             traceback.print_exc()
 
+    def _mark_status_error(self, sae, op_label=None):
+        # Shared handling for an illegal status assignment raised by a pipeline
+        # stage: log it, force the instance to ERROR and block its remaining
+        # cases with a uniform reason.
+        logger.error(str(sae))
+        self.instance.status = TwisterStatus.ERROR
+        reason = INCORRECT_STATUS_REASON if op_label is None \
+            else f"{INCORRECT_STATUS_REASON} on {op_label}"
+        self.instance.reason = reason
+        self.instance.add_missing_case_status(TwisterStatus.BLOCK, reason)
+
+    # Maps a pipeline op name to the ProjectBuilder method that runs it. Each
+    # handler computes the next op, enqueues follow-up work and owns its own
+    # error handling (via _mark_status_error).
+    _PIPELINE_OPS = {
+        "filter": "_op_filter",
+        "cmake": "_op_cmake",
+        "build": "_op_build",
+        "post_build": "_op_post_build",
+        "gather_metrics": "_op_gather_metrics",
+        "run": "_op_run",
+        "coverage": "_op_coverage",
+        "report": "_op_report",
+        "cleanup": "_op_cleanup",
+    }
+
     def process(self, processing_queue: deque, processing_ready: dict[str, TestInstance],
                 message, lock, results: ExecutionCounter):
-        next_op = None
-        additionals = {}
-
         op = message.get('op')
         options = self.options
         if not logger.handlers:
             setup_logging(options.outdir, options.log_file, options.log_level, options.timestamps)
         self.instance.setup_handler(self.env)
 
-        if op == "filter":
-            try:
-                ret = self.cmake(filter_stages=self.instance.filter_stages)
-                if self.instance.status in [TwisterStatus.FAIL, TwisterStatus.ERROR]:
+        handler_name = self._PIPELINE_OPS.get(op)
+        if handler_name is not None:
+            getattr(self, handler_name)(
+                processing_queue, processing_ready, message, lock, results
+            )
+
+    def _op_filter(self, processing_queue, processing_ready, message, lock, results):
+        next_op = None
+        try:
+            ret = self.cmake(filter_stages=self.instance.filter_stages)
+            if self.instance.status in [TwisterStatus.FAIL, TwisterStatus.ERROR]:
+                next_op = 'report'
+            else:
+                # Here we check the dt/kconfig filter results coming from running cmake
+                if self.instance.name in ret['filter'] and ret['filter'][self.instance.name]:
+                    logger.debug(f"filtering {self.instance.name}")
+                    self.instance.status = TwisterStatus.FILTER
+                    self.instance.reason = RUNTIME_FILTER_REASON
+                    results.filtered_runtime_increment()
+                    self.instance.add_missing_case_status(TwisterStatus.FILTER)
                     next_op = 'report'
                 else:
-                    # Here we check the dt/kconfig filter results coming from running cmake
-                    if self.instance.name in ret['filter'] and ret['filter'][self.instance.name]:
-                        logger.debug(f"filtering {self.instance.name}")
-                        self.instance.status = TwisterStatus.FILTER
-                        self.instance.reason = "runtime filter"
-                        results.filtered_runtime_increment()
-                        self.instance.add_missing_case_status(TwisterStatus.FILTER)
-                        next_op = 'report'
+                    next_op = 'cmake'
+        except StatusAttributeError as sae:
+            self._mark_status_error(sae)
+            next_op = 'report'
+        finally:
+            self._add_to_processing_queue(processing_queue, next_op)
+
+    # The build process, call cmake and build with configured generator
+    def _op_cmake(self, processing_queue, processing_ready, message, lock, results):
+        next_op = None
+        try:
+            ret = self.cmake()
+            if self.instance.status in [TwisterStatus.FAIL, TwisterStatus.ERROR]:
+                next_op = 'report'
+            elif self.options.cmake_only:
+                if self.instance.status == TwisterStatus.NONE:
+                    logger.debug(f"CMake only: PASS {self.instance.name}")
+                    self.instance.status = TwisterStatus.NOTRUN
+                    self.instance.add_missing_case_status(TwisterStatus.NOTRUN, 'CMake only')
+                next_op = 'report'
+            else:
+                # Here we check the runtime filter results coming from running cmake
+                if self.instance.name in ret['filter'] and ret['filter'][self.instance.name]:
+                    logger.debug(f"filtering {self.instance.name}")
+                    self.instance.status = TwisterStatus.FILTER
+                    self.instance.reason = RUNTIME_FILTER_REASON
+                    results.filtered_runtime_increment()
+                    self.instance.add_missing_case_status(TwisterStatus.FILTER)
+                    next_op = 'report'
+                else:
+                    next_op = 'build'
+        except StatusAttributeError as sae:
+            self._mark_status_error(sae)
+            next_op = 'report'
+        finally:
+            self._add_to_processing_queue(processing_queue, next_op)
+
+    def _op_build(self, processing_queue, processing_ready, message, lock, results):
+        next_op = None
+        try:
+            logger.debug(f"build test: {self.instance.name}")
+            ret = self.build()
+            if not ret:
+                self.instance.status = TwisterStatus.ERROR
+                self.instance.reason = "Build Failure"
+                next_op = 'report'
+            else:
+                # Count skipped cases during build, for example
+                # due to ram/rom overflow.
+                if  self.instance.status == TwisterStatus.SKIP:
+                    results.skipped_increment()
+                    self.instance.add_missing_case_status(
+                        TwisterStatus.SKIP,
+                        self.instance.reason
+                    )
+
+                if ret.get('returncode', 1) > 0:
+                    self.instance.add_missing_case_status(
+                        TwisterStatus.BLOCK,
+                        self.instance.reason
+                    )
+                    next_op = 'report'
+                else:
+                    if self.instance.testsuite.harness in ['ztest', 'test']:
+                        logger.debug(
+                            f"Determine test cases for test instance: {self.instance.name}"
+                        )
+                        try:
+                            self.determine_testcases(results)
+                            next_op = 'post_build'
+                        except BuildError as e:
+                            logger.error(str(e))
+                            self.instance.status = TwisterStatus.ERROR
+                            self.instance.reason = str(e)
+                            next_op = 'report'
                     else:
-                        next_op = 'cmake'
-            except StatusAttributeError as sae:
-                logger.error(str(sae))
+                        next_op = 'post_build'
+        except StatusAttributeError as sae:
+            self._mark_status_error(sae)
+            next_op = 'report'
+        finally:
+            self._add_to_processing_queue(processing_queue, next_op)
+
+    # Run post-build checks on the freshly built artifacts
+    def _op_post_build(self, processing_queue, processing_ready, message, lock, results):
+        next_op = None
+        try:
+            ret = self.post_build()
+            if ret.get('returncode', 1) > 0:
                 self.instance.status = TwisterStatus.ERROR
-                reason = 'Incorrect status assignment'
-                self.instance.reason = reason
-                self.instance.add_missing_case_status(TwisterStatus.BLOCK, reason)
+                self.instance.reason = ret.get('reason', 'Post-build check failure')
+                self.instance.add_missing_case_status(
+                    TwisterStatus.BLOCK,
+                    self.instance.reason
+                )
                 next_op = 'report'
-            finally:
-                self._add_to_processing_queue(processing_queue, next_op)
+            else:
+                next_op = 'gather_metrics'
+        except StatusAttributeError as sae:
+            self._mark_status_error(sae)
+            next_op = 'report'
+        finally:
+            self._add_to_processing_queue(processing_queue, next_op)
 
-        # The build process, call cmake and build with configured generator
-        elif op == "cmake":
-            try:
-                ret = self.cmake()
-                if self.instance.status in [TwisterStatus.FAIL, TwisterStatus.ERROR]:
-                    next_op = 'report'
-                elif self.options.cmake_only:
-                    if self.instance.status == TwisterStatus.NONE:
-                        logger.debug(f"CMake only: PASS {self.instance.name}")
-                        self.instance.status = TwisterStatus.NOTRUN
-                        self.instance.add_missing_case_status(TwisterStatus.NOTRUN, 'CMake only')
-                    next_op = 'report'
-                else:
-                    # Here we check the runtime filter results coming from running cmake
-                    if self.instance.name in ret['filter'] and ret['filter'][self.instance.name]:
-                        logger.debug(f"filtering {self.instance.name}")
-                        self.instance.status = TwisterStatus.FILTER
-                        self.instance.reason = "runtime filter"
-                        results.filtered_runtime_increment()
-                        self.instance.add_missing_case_status(TwisterStatus.FILTER)
-                        next_op = 'report'
-                    else:
-                        next_op = 'build'
-            except StatusAttributeError as sae:
-                logger.error(str(sae))
+    def _op_gather_metrics(self, processing_queue, processing_ready, message, lock, results):
+        next_op = None
+        try:
+            ret = self.gather_metrics(self.instance)
+            if not ret or ret.get('returncode', 1) > 0:
                 self.instance.status = TwisterStatus.ERROR
-                reason = 'Incorrect status assignment'
-                self.instance.reason = reason
-                self.instance.add_missing_case_status(TwisterStatus.BLOCK, reason)
+                self.instance.reason = "Build Failure at gather_metrics."
                 next_op = 'report'
-            finally:
-                self._add_to_processing_queue(processing_queue, next_op)
-
-        elif op == "build":
-            try:
-                logger.debug(f"build test: {self.instance.name}")
-                ret = self.build()
-                if not ret:
-                    self.instance.status = TwisterStatus.ERROR
-                    self.instance.reason = "Build Failure"
-                    next_op = 'report'
-                else:
-                    # Count skipped cases during build, for example
-                    # due to ram/rom overflow.
-                    if  self.instance.status == TwisterStatus.SKIP:
-                        results.skipped_increment()
-                        self.instance.add_missing_case_status(
-                            TwisterStatus.SKIP,
-                            self.instance.reason
-                        )
-
-                    if ret.get('returncode', 1) > 0:
-                        self.instance.add_missing_case_status(
-                            TwisterStatus.BLOCK,
-                            self.instance.reason
-                        )
-                        next_op = 'report'
-                    else:
-                        if self.instance.testsuite.harness in ['ztest', 'test']:
-                            logger.debug(
-                                f"Determine test cases for test instance: {self.instance.name}"
-                            )
-                            try:
-                                self.determine_testcases(results)
-                                next_op = 'gather_metrics'
-                            except BuildError as e:
-                                logger.error(str(e))
-                                self.instance.status = TwisterStatus.ERROR
-                                self.instance.reason = str(e)
-                                next_op = 'report'
-                        else:
-                            next_op = 'gather_metrics'
-            except StatusAttributeError as sae:
-                logger.error(str(sae))
-                self.instance.status = TwisterStatus.ERROR
-                reason = 'Incorrect status assignment'
-                self.instance.reason = reason
-                self.instance.add_missing_case_status(TwisterStatus.BLOCK, reason)
+            elif self.instance.run and self.instance.handler.ready:
+                next_op = 'run'
+            else:
+                if self.instance.status == TwisterStatus.NOTRUN:
+                    run_conditions =  (
+                        f"(run:{self.instance.run},"
+                        f" handler.ready:{self.instance.handler.ready})"
+                    )
+                    logger.debug(f"Instance {self.instance.name} can't run {run_conditions}")
+                    self.instance.add_missing_case_status(
+                        TwisterStatus.NOTRUN,
+                        "Nowhere to run"
+                    )
                 next_op = 'report'
-            finally:
-                self._add_to_processing_queue(processing_queue, next_op)
+        except StatusAttributeError as sae:
+            self._mark_status_error(sae)
+            next_op = 'report'
+        finally:
+            self._add_to_processing_queue(processing_queue, next_op)
 
-        elif op == "gather_metrics":
-            try:
-                ret = self.gather_metrics(self.instance)
-                if not ret or ret.get('returncode', 1) > 0:
-                    self.instance.status = TwisterStatus.ERROR
-                    self.instance.reason = "Build Failure at gather_metrics."
-                    next_op = 'report'
-                elif self.instance.run and self.instance.handler.ready:
-                    next_op = 'run'
-                else:
-                    if self.instance.status == TwisterStatus.NOTRUN:
-                        run_conditions =  (
-                            f"(run:{self.instance.run},"
-                            f" handler.ready:{self.instance.handler.ready})"
-                        )
-                        logger.debug(f"Instance {self.instance.name} can't run {run_conditions}")
-                        self.instance.add_missing_case_status(
-                            TwisterStatus.NOTRUN,
-                            "Nowhere to run"
-                        )
-                    next_op = 'report'
-            except StatusAttributeError as sae:
-                logger.error(str(sae))
-                self.instance.status = TwisterStatus.ERROR
-                reason = 'Incorrect status assignment'
-                self.instance.reason = reason
-                self.instance.add_missing_case_status(TwisterStatus.BLOCK, reason)
-                next_op = 'report'
-            finally:
-                self._add_to_processing_queue(processing_queue, next_op)
+    # Run the generated binary using one of the supported handlers
+    def _op_run(self, processing_queue, processing_ready, message, lock, results):
+        next_op = None
+        additionals = {}
+        processing_queue_updated = False
+        try:
+            if self.ensure_required_apps_ready(processing_ready):
+                with self.reserve_hardware() as ready_to_run:
+                    if ready_to_run:
+                        logger.debug(f"run test: {self.instance.name}")
+                        self.run()
+                        logger.debug(f"run status: {self.instance.name} {self.instance.status}")
 
-        # Run the generated binary using one of the supported handlers
-        elif op == "run":
-            processing_queue_updated = False
-            try:
-                if self.ensure_required_apps_ready(processing_ready):
-                    with self.reserve_hardware() as ready_to_run:
-                        if ready_to_run:
-                            logger.debug(f"run test: {self.instance.name}")
-                            self.run()
-                            logger.debug(f"run status: {self.instance.name} {self.instance.status}")
+            # to make it work with pickle
+            self.instance.handler.thread = None
 
-                # to make it work with pickle
-                self.instance.handler.thread = None
-
-                next_op = "coverage" if self.options.coverage else "report"
-                additionals = {
-                    "status": self.instance.status,
-                    "reason": self.instance.reason
-                }
-            except StatusAttributeError as sae:
-                logger.error(str(sae))
-                self.instance.status = TwisterStatus.ERROR
-                reason = 'Incorrect status assignment'
-                self.instance.reason = reason
-                self.instance.add_missing_case_status(TwisterStatus.BLOCK, reason)
-                next_op = 'report'
-                additionals = {}
-            except (NoDeviceAvailableException, NoRequiredApplicationNotReadyException):
-                if processing_ready.get(self.instance.name) is None:
-                    # Register this instance as ready (build succeeded) so that other instances
-                    # listing it as a required application can unblock and proceed.
-                    # This also handles mutual dependencies between instances,
-                    # letting the pair resolve without deadlock.
-                    # The entry will be overwritten with the final state in the 'report' stage.
-                    with lock:
-                        processing_ready.update({self.instance.name: self.instance})
-
-                # no device available to run the test or required application not ready,
-                # add the task back to the pipeline to process it later
-                processing_queue.appendleft(message)
-                processing_queue_updated = True
-                # to avoid busy waiting
-                time.sleep(1)
-            finally:
-                if not processing_queue_updated:
-                    self._add_to_processing_queue(processing_queue, next_op, additionals)
-
-        # Run per-instance code coverage
-        elif op == "coverage":
-            try:
-                logger.debug(f"Run coverage for '{self.instance.name}'")
-                self.instance.coverage_status, self.instance.coverage = \
-                        run_coverage_instance(self.options, self.instance)
-                next_op = 'report'
-                additionals = {
-                    "status": self.instance.status,
-                    "reason": self.instance.reason
-                }
-            except StatusAttributeError as sae:
-                logger.error(str(sae))
-                self.instance.status = TwisterStatus.ERROR
-                reason = f"Incorrect status assignment on {op}"
-                self.instance.reason = reason
-                self.instance.add_missing_case_status(TwisterStatus.BLOCK, reason)
-                next_op = 'report'
-                additionals = {}
-            finally:
-                self._add_to_processing_queue(processing_queue, next_op, additionals)
-
-        # Report results and output progress to screen
-        elif op == "report":
-            try:
+            next_op = "coverage" if self.options.coverage else "report"
+            additionals = {
+                "status": self.instance.status,
+                "reason": self.instance.reason
+            }
+        except StatusAttributeError as sae:
+            self._mark_status_error(sae)
+            next_op = 'report'
+            additionals = {}
+        except (NoDeviceAvailableException, NoRequiredApplicationNotReadyException):
+            if processing_ready.get(self.instance.name) is None:
+                # Register this instance as ready (build succeeded) so that other instances
+                # listing it as a required application can unblock and proceed.
+                # This also handles mutual dependencies between instances,
+                # letting the pair resolve without deadlock.
+                # The entry will be overwritten with the final state in the 'report' stage.
                 with lock:
                     processing_ready.update({self.instance.name: self.instance})
-                    self.report_out(results)
 
-                if not self.options.coverage:
-                    if self.options.prep_artifacts_for_testing:
-                        next_op = 'cleanup'
-                        additionals = {"mode": "device"}
-                    elif self.options.runtime_artifact_cleanup == "pass" and \
-                        self.instance.status in [TwisterStatus.PASS, TwisterStatus.NOTRUN]:
-                        next_op = 'cleanup'
-                        additionals = {"mode": "passed"}
-                    elif self.options.runtime_artifact_cleanup == "all":
-                        next_op = 'cleanup'
-                        additionals = {"mode": "all"}
-            except StatusAttributeError as sae:
-                logger.error(str(sae))
-                self.instance.status = TwisterStatus.ERROR
-                reason = 'Incorrect status assignment'
-                self.instance.reason = reason
-                self.instance.add_missing_case_status(TwisterStatus.BLOCK, reason)
-                next_op = None
-                additionals = {}
-            finally:
+            # no device available to run the test or required application not ready,
+            # add the task back to the pipeline to process it later
+            processing_queue.appendleft(message)
+            processing_queue_updated = True
+            # to avoid busy waiting
+            time.sleep(1)
+        finally:
+            if not processing_queue_updated:
                 self._add_to_processing_queue(processing_queue, next_op, additionals)
 
-        elif op == "cleanup":
-            try:
-                mode = message.get("mode")
-                if mode == "device":
-                    self.cleanup_device_testing_artifacts()
-                elif (
-                    mode == "passed"
-                    or (mode == "all" and self.instance.reason != "CMake build failure")
-                ):
-                    self.cleanup_artifacts()
-            except StatusAttributeError as sae:
-                logger.error(str(sae))
-                self.instance.status = TwisterStatus.ERROR
-                reason = 'Incorrect status assignment'
-                self.instance.reason = reason
-                self.instance.add_missing_case_status(TwisterStatus.BLOCK, reason)
+    # Run per-instance code coverage
+    def _op_coverage(self, processing_queue, processing_ready, message, lock, results):
+        next_op = None
+        additionals = {}
+        try:
+            logger.debug(f"Run coverage for '{self.instance.name}'")
+            self.instance.coverage_status, self.instance.coverage = \
+                    run_coverage_instance(self.options, self.instance)
+            next_op = 'report'
+            additionals = {
+                "status": self.instance.status,
+                "reason": self.instance.reason
+            }
+        except StatusAttributeError as sae:
+            self._mark_status_error(sae, op_label='coverage')
+            next_op = 'report'
+            additionals = {}
+        finally:
+            self._add_to_processing_queue(processing_queue, next_op, additionals)
+
+    # Report results and output progress to screen
+    def _op_report(self, processing_queue, processing_ready, message, lock, results):
+        next_op = None
+        additionals = {}
+        try:
+            with lock:
+                processing_ready.update({self.instance.name: self.instance})
+                self.report_out(results)
+
+            if not self.options.coverage:
+                if self.options.prep_artifacts_for_testing:
+                    next_op = 'cleanup'
+                    additionals = {"mode": "device"}
+                elif self.options.runtime_artifact_cleanup == "pass" and \
+                    self.instance.status in [TwisterStatus.PASS, TwisterStatus.NOTRUN]:
+                    next_op = 'cleanup'
+                    additionals = {"mode": "passed"}
+                elif self.options.runtime_artifact_cleanup == "all":
+                    next_op = 'cleanup'
+                    additionals = {"mode": "all"}
+        except StatusAttributeError as sae:
+            self._mark_status_error(sae)
+            next_op = None
+            additionals = {}
+        finally:
+            self._add_to_processing_queue(processing_queue, next_op, additionals)
+
+    def _op_cleanup(self, processing_queue, processing_ready, message, lock, results):
+        try:
+            mode = message.get("mode")
+            if mode == "device":
+                self.cleanup_device_testing_artifacts()
+            elif (
+                mode == "passed"
+                or (mode == "all" and self.instance.reason != "CMake build failure")
+            ):
+                self.cleanup_artifacts()
+        except StatusAttributeError as sae:
+            self._mark_status_error(sae)
 
     def demangle(self, symbol_name):
         if symbol_name[:2] == '_Z':
@@ -1308,7 +1128,7 @@ class ProjectBuilder(FilterBuilder):
                 # Keep previous statuses and reasons
                 tc_info = tc_keeper.get(testcase_id, {})
                 if not tc_info and self.trace:
-                    # Also happens when Ztest uses macroses, eg. DEFINE_TEST_VARIANT
+                    # Also happens when Ztest uses macros, eg. DEFINE_TEST_VARIANT
                     logger.debug(f"Ztest case '{testcase_id}' discovered for "
                                  f"'{self.instance.testsuite.source_dir_rel}' "
                                  f"with {list(tc_keeper)}")
@@ -1364,6 +1184,7 @@ class ProjectBuilder(FilterBuilder):
 
         files_to_keep = self._get_binaries()
         files_to_keep.append(os.path.join('zephyr', 'runners.yaml'))
+        files_to_keep.append(os.path.join('zephyr', 'edt.pickle'))
 
         if self.instance.sysbuild and self.instance.domains:
             files_to_keep.append('domains.yaml')
@@ -1384,7 +1205,8 @@ class ProjectBuilder(FilterBuilder):
             os.path.join(domain, 'CMakeFiles', 'rules.ninja'),
             os.path.join(domain, 'Makefile'),
             os.path.join(domain, 'zephyr', '.config'),
-            os.path.join(domain, 'zephyr', 'runners.yaml')
+            os.path.join(domain, 'zephyr', 'runners.yaml'),
+            os.path.join(domain, 'zephyr', 'edt.pickle')
             ]
         return allow
 
@@ -1460,12 +1282,18 @@ class ProjectBuilder(FilterBuilder):
         self._sanitize_runners_file()
         self._sanitize_zephyr_base_from_files()
 
-    def _sanitize_runners_file(self):
+        if self.instance.sysbuild and self.instance.domains:
+            for domain in self.instance.domains.get_domains():
+                self._sanitize_runners_file(domain.name)
+                self._sanitize_zephyr_base_from_files(domain.name)
+
+    def _sanitize_runners_file(self, domain: str = ''):
         """
         Replace absolute paths of binary files for relative ones. The base
-        directory for those files is f"{self.instance.build_dir}/zephyr"
+        directory for those files is f"{self.instance.build_dir}/{domain}/zephyr"
+        for domain builds, or f"{self.instance.build_dir}/zephyr" otherwise.
         """
-        runners_dir_path: str = os.path.join(self.instance.build_dir, 'zephyr')
+        runners_dir_path: str = os.path.join(self.instance.build_dir, domain, 'zephyr')
         runners_file_path: str = os.path.join(runners_dir_path, 'runners.yaml')
         if not os.path.exists(runners_file_path):
             return
@@ -1491,7 +1319,7 @@ class ProjectBuilder(FilterBuilder):
         with open(runners_file_path, 'w') as file:
             file.write(runners_content_text)
 
-    def _sanitize_zephyr_base_from_files(self):
+    def _sanitize_zephyr_base_from_files(self, domain: str = ''):
         """
         Remove Zephyr base paths from selected files.
         """
@@ -1500,7 +1328,7 @@ class ProjectBuilder(FilterBuilder):
             os.path.join('zephyr', 'runners.yaml'),
         ]
         for file_path in files_to_sanitize:
-            file_path = os.path.join(self.instance.build_dir, file_path)
+            file_path = os.path.join(self.instance.build_dir, domain, file_path)
             if not os.path.exists(file_path):
                 continue
 
@@ -1553,6 +1381,13 @@ class ProjectBuilder(FilterBuilder):
                     )
                     results.warnings_increment(1)
 
+
+    @staticmethod
+    def _colored_count(count, status, always=False):
+        # Right-aligned, 4-wide count coloured with the status colour when it is
+        # non-zero (or `always`), otherwise reset to neutral.
+        color = TwisterStatus.get_color(status) if always or count > 0 else Fore.RESET
+        return f"{color}{count:>4}{Fore.RESET}"
 
     def report_out(self, results):
         total_to_do = results.total - results.filtered_static
@@ -1640,7 +1475,11 @@ class ProjectBuilder(FilterBuilder):
 
             if instance.status in [TwisterStatus.ERROR, TwisterStatus.FAIL]:
                 self.log_info_file(self.options.inline_logs)
-        else:
+        elif not console_ui_active():
+            # The single-line progress ticker owns stdout; skip it while the
+            # full-screen console monitor owns the terminal. The gate is the
+            # live UI flag, not the option, so the ticker resumes as soon as
+            # the user leaves the dashboard mid-run.
             completed_perc = 0
             if total_to_do > 0:
                 completed_perc = int(
@@ -1653,29 +1492,14 @@ class ProjectBuilder(FilterBuilder):
                 f"{unfiltered:>4}/{total_to_do:>4}"
                 f"{Fore.RESET}  {completed_perc:>2}%"
             )
-            notrun_section = (
-                f"{TwisterStatus.get_color(TwisterStatus.NOTRUN)}{results.notrun:>4}{Fore.RESET}"
+            notrun_section = self._colored_count(
+                results.notrun, TwisterStatus.NOTRUN, always=True
             )
-            filtered_section_color = (
-                TwisterStatus.get_color(TwisterStatus.SKIP)
-                if results.filtered_configs > 0
-                else Fore.RESET
+            filtered_section = self._colored_count(
+                results.filtered_configs, TwisterStatus.SKIP
             )
-            filtered_section = (
-                f"{filtered_section_color}{results.filtered_configs:>4}{Fore.RESET}"
-            )
-            failed_section_color = (
-                TwisterStatus.get_color(TwisterStatus.FAIL) if results.failed > 0 else Fore.RESET
-            )
-            failed_section = (
-                f"{failed_section_color}{results.failed:>4}{Fore.RESET}"
-            )
-            error_section_color = (
-                TwisterStatus.get_color(TwisterStatus.ERROR) if results.error > 0 else Fore.RESET
-            )
-            error_section = (
-                f"{error_section_color}{results.error:>4}{Fore.RESET}"
-            )
+            failed_section = self._colored_count(results.failed, TwisterStatus.FAIL)
+            error_section = self._colored_count(results.error, TwisterStatus.ERROR)
             sys.stdout.write(
                 f"INFO    - Total complete: {complete_section}"
                 f"  built (not run): {notrun_section},"
@@ -1735,7 +1559,10 @@ class ProjectBuilder(FilterBuilder):
                 if self.instance.platform.arch == cond_args[1]:
                     args.append(cond_args[2])
             elif cond_args[0] == "platform" and len(cond_args) == 3:
-                if self.instance.platform.name == cond_args[1]:
+                if (
+                    cond_args[1] in self.instance.platform.name
+                    or cond_args[1] in self.instance.platform.aliases
+                ):
                     args.append(cond_args[2])
             elif cond_args[0] == "simulation" and len(cond_args) == 3:
                 if self.instance.platform.simulation == cond_args[1]:
@@ -1772,6 +1599,71 @@ class ProjectBuilder(FilterBuilder):
             return
         return build_result
 
+    def post_build(self):
+        """Post-build processing against the freshly built artifacts.
+
+        This stage always runs after a successful build. It first resolves
+        simulator availability (which may mark the instance as not run), then
+        runs the optional post-build checks. The two concerns are handled by
+        dedicated methods.
+        """
+        self.check_simulator_availability()
+        return self.run_post_build_checks()
+
+    def check_simulator_availability(self):
+        """Mark the instance as not run if its simulator binary, resolved at
+        CMake configure time (recorded in CMakeCache), was not found.
+
+        Availability of such simulators (e.g. Arm FVP) cannot be determined
+        during test planning, so it is checked here once the build has run.
+        """
+        if self.instance.run and (sim_reason := self._simulator_unavailable_reason()):
+            logger.debug(f"Instance {self.instance.name} can't run: {sim_reason}")
+            self.instance.run = False
+            self.instance.status = TwisterStatus.NOTRUN
+            self.instance.reason = sim_reason
+            self.instance.add_missing_case_status(TwisterStatus.NOTRUN, sim_reason)
+
+    def run_post_build_checks(self):
+        """Run the optional post-build checks, gated by ``--post-build-checks``.
+
+        Each check named in ``POST_BUILD_CHECKS`` returns ``None`` on success
+        or a human-readable reason string on failure; the first failing check
+        short-circuits and fails the build.
+        """
+        if not self.options.post_build_checks:
+            return {"returncode": 0}
+
+        for check_name in self.POST_BUILD_CHECKS:
+            reason = getattr(self, check_name)()
+            if reason:
+                logger.error(
+                    f"Post-build check '{check_name}' failed for "
+                    f"{self.instance.name}: {reason}"
+                )
+                return {"returncode": 1, "reason": reason}
+        return {"returncode": 0}
+
+    def check_no_nested_git_repos(self):
+        """Post-build check: a test or platform must never clone a git tree
+        into its build directory. Detect any nested git repository (a ``.git``
+        directory or file) under the build directory and fail if found.
+        """
+        found = []
+        for dirpath, dirnames, filenames in os.walk(self.instance.build_dir):
+            if '.git' in dirnames:
+                found.append(os.path.join(dirpath, '.git'))
+                # Do not descend into the discovered repository.
+                dirnames.remove('.git')
+            if '.git' in filenames:
+                found.append(os.path.join(dirpath, '.git'))
+        if found:
+            return (
+                "git repository cloned into build directory during build: "
+                + ", ".join(found)
+            )
+        return None
+
     def run(self):
 
         instance = self.instance
@@ -1779,6 +1671,10 @@ class ProjectBuilder(FilterBuilder):
         if instance.handler.ready:
             logger.debug(f"Reset instance status from '{instance.status}' to None before run.")
             instance.status = TwisterStatus.NONE
+            # The handler only fills in a reason of its own, such as the exit
+            # code, when none is set: drop whatever a loaded test plan or an
+            # earlier retry iteration left behind.
+            instance.reason = None
 
             if(self.options.seed is not None and instance.platform.name.startswith("native_")):
                 self.parse_generated()
@@ -1789,7 +1685,7 @@ class ProjectBuilder(FilterBuilder):
             if self.options.extra_test_args and instance.platform.arch == "posix":
                 instance.handler.extra_test_args = self.options.extra_test_args
 
-            harness = HarnessImporter.get_harness(instance.testsuite.harness.capitalize())
+            harness: Harness = HarnessImporter.get_harness(instance.testsuite.harness.capitalize())
             try:
                 harness.configure(instance)
             except ConfigurationError as error:
@@ -1797,13 +1693,38 @@ class ProjectBuilder(FilterBuilder):
                 instance.reason = str(error)
                 logger.error(instance.reason)
                 return
-            #
-            if isinstance(harness, Pytest):
-                harness.pytest_run(instance.handler.get_test_timeout())
-            elif isinstance(harness, Ctest):
-                harness.ctest_run(instance.handler.get_test_timeout())
-            else:
-                instance.handler.handle(harness)
+
+            # A sidecar (selected with the `sidecar:` field, or attached by
+            # twister e.g. for ivshmem coverage) provisions a host-side resource
+            # around the run, e.g. a virtiofsd daemon or an ivshmem backing file.
+            # It is set up before the test executes by whichever path runs it --
+            # a harness that executes the test itself, or the handler -- and torn
+            # down afterwards. Teardown always runs once the sidecar has been
+            # configured, including when setup() failed part way through, so a
+            # sidecar never leaks what it already provisioned.
+            try:
+                sidecar = SidecarImporter.get_sidecar(instance.sidecar)
+            except ValueError as error:
+                instance.status = TwisterStatus.ERROR
+                instance.reason = str(error)
+                logger.error(instance.reason)
+                return
+            if sidecar is not None:
+                sidecar.configure(instance)
+
+            try:
+                # Provision on its own, before anything executes the test: a
+                # sidecar must never be short-circuited away by how the test is
+                # run. setup() reports whether execution should proceed at all.
+                proceed = sidecar.setup() if sidecar is not None else True
+
+                # If the harness does not handle execution itself, delegate to
+                # the handler.
+                if proceed and not harness.run(instance.handler.get_test_timeout()):
+                    instance.handler.handle(harness)
+            finally:
+                if sidecar is not None:
+                    sidecar.teardown()
 
         sys.stdout.flush()
 
@@ -1819,6 +1740,55 @@ class ProjectBuilder(FilterBuilder):
             instance.metrics["available_rom"] = 0
             instance.metrics["available_ram"] = 0
         return build_result
+
+    def _cmake_cache_path(self) -> str:
+        """Path to the CMakeCache.txt holding this instance's build variables.
+
+        For sysbuild builds the application image (and therefore variables
+        such as the simulator executable) lives in the default domain's build
+        directory rather than the top-level build directory.
+        """
+        build_dir = self.build_dir
+        if self.instance.sysbuild:
+            domain_path = os.path.join(build_dir, "domains.yaml")
+            try:
+                domains = Domains.from_file(domain_path)
+            except FileNotFoundError:
+                return os.path.join(build_dir, "CMakeCache.txt")
+            domain_build = domains.get_default_domain().build_dir
+            if not os.path.isabs(domain_build):
+                domain_build = os.path.normpath(os.path.join(build_dir, domain_build))
+            build_dir = domain_build
+        return os.path.join(build_dir, "CMakeCache.txt")
+
+    def _simulator_unavailable_reason(self) -> str | None:
+        """Return a reason string if the instance's simulator binary was not
+        found at CMake configure time, otherwise None.
+
+        Some simulators (e.g. Arm FVP) resolve their executable at configure
+        time via find_program(), and the binary that gets used can vary with
+        the build configuration, so their availability cannot be determined
+        during test planning. The result is recorded in CMakeCache, which is
+        inspected here after the build.
+        """
+        simulator = self.instance.platform.simulator_by_name(self.options.sim_name)
+        if simulator is None:
+            return None
+
+        cmake_var = SIM_PROGRAM_CMAKE_VARS.get(simulator.name)
+        if cmake_var is None:
+            return None
+
+        try:
+            cache = CMakeCache.from_file(self._cmake_cache_path())
+        except FileNotFoundError:
+            return None
+
+        value = cache.get(cmake_var)
+        if value is None or str(value).endswith("-NOTFOUND"):
+            return f"{simulator.name} simulator binary not found"
+
+        return None
 
     @staticmethod
     def calc_size(instance: TestInstance, from_buildlog: bool):
@@ -1933,6 +1903,99 @@ class TwisterRunner:
         self.jobs = 1
         self.results = None
         self.jobserver = None
+        # multiprocessing.Queue carrying run-monitor events from the worker
+        # processes; stays None unless monitoring is enabled.
+        self.event_queue = None
+
+    def _emit_event(self, kind, op, instance, **extra):
+        '''Post a monitoring event; never let monitoring break the pipeline.'''
+        if self.event_queue is None:
+            return
+        with contextlib.suppress(Exception):
+            self.event_queue.put_nowait(make_event(kind, op, instance, **extra))
+
+    def _console_monitor_wanted(self):
+        '''--console-monitor requested and usable in this environment.'''
+        if getattr(self.options, 'console_monitor', False) is not True:
+            return False
+        if not (sys.stdout.isatty() and sys.stdin.isatty()):
+            logger.warning(
+                "console monitor requires an interactive terminal, "
+                "continuing with normal output"
+            )
+            return False
+        try:
+            import curses  # noqa: F401
+        except ImportError:
+            logger.warning(
+                "console monitor requires curses (unavailable on this "
+                "platform), continuing with normal output"
+            )
+            return False
+        return True
+
+    def _start_monitors(self):
+        '''Start the run monitor and console UI if --console-monitor is on.
+
+        Returns (monitor, console_ui, console_ui_thread), all None when
+        monitoring is off. The monitor and UI objects hold threads, so they
+        are deliberately NOT stored on self: self is pickled/forked into the
+        worker processes, which only need the picklable event_queue.
+        '''
+        if not self._console_monitor_wanted():
+            return None, None, None
+        from twisterlib.runmonitor import RunMonitor
+
+        self.event_queue = mp.Queue()
+        monitor = RunMonitor(self.event_queue, self.results)
+        monitor.state.init_plan(self.instances, self.options.outdir)
+        monitor.state.set_meta(
+            jobs=self.jobs,
+            version=getattr(self.env, 'version', ''),
+            iteration=1,
+        )
+        if not monitor.start():
+            self.event_queue = None
+            return None, None, None
+
+        console_ui, ui_thread = self._start_console_ui(monitor)
+        return monitor, console_ui, ui_thread
+
+    def _start_console_ui(self, monitor):
+        '''Run the console dashboard in a thread of this (main) process.
+
+        Console logging is muted while the UI owns the terminal (everything
+        still goes to twister.log) and restored when the UI exits, whether
+        the user left with 'q' or the run ended.
+        '''
+        from twisterlib.consolemonitor import ConsoleUI, LocalMonitorSource
+        from twisterlib.log_helper import mute_console_logging, restore_console_logging
+
+        ui = ConsoleUI(LocalMonitorSource(monitor), interval=1.0)
+        ui.embedded = True
+        muted = mute_console_logging()
+        # Arm the shared UI-active flag the worker processes watch: while it
+        # is set they skip the progress ticker and terminal resets. It is
+        # cleared the moment the UI exits so normal output resumes
+        # immediately, even when the user leaves the dashboard mid-run. Must
+        # be created here, before execute() forks the workers.
+        from twisterlib.runmonitor import clear_ui_active_flag, create_ui_active_flag
+
+        create_ui_active_flag()
+
+        def run_ui():
+            try:
+                ui.run()
+            except Exception as e:
+                logger.error(f"console monitor UI failed: {e}")
+            finally:
+                clear_ui_active_flag()
+                restore_console_logging(muted)
+                logger.info("Console monitor closed")
+
+        thread = threading.Thread(target=run_ui, name='twister-console-ui', daemon=True)
+        thread.start()
+        return ui, thread
 
     def run(self):
 
@@ -1960,7 +2023,14 @@ class TwisterRunner:
             if os.name == 'posix':
                 self.jobserver = GNUMakeJobClient.from_environ(jobs=self.options.jobs)
                 if not self.jobserver:
-                    self.jobserver = GNUMakeJobServer(self.jobs)
+                    # One job server serves every build, so any suite counts
+                    cmake_args = list(self.options.extra_args)
+                    for instance in self.instances.values():
+                        cmake_args.extend(instance.testsuite.extra_args)
+                    self.jobserver = GNUMakeJobServer(
+                        self.jobs,
+                        fifo=fifo_supported(self.env.generator_cmd, cmake_args),
+                    )
                 elif self.jobserver.jobs:
                     self.jobs = self.jobserver.jobs
             # TODO: Implement this on windows/mac also
@@ -1971,10 +2041,15 @@ class TwisterRunner:
 
         self.update_counting_before_pipeline()
 
+        monitor, console_ui, console_ui_thread = self._start_monitors()
+
+        aborted = False
         while True:
             self.results.iteration_increment()
 
             if self.results.iteration > 1:
+                if monitor:
+                    monitor.state.note_iteration(self.results.iteration)
                 logger.info(f"{self.results.iteration} Iteration:")
                 time.sleep(self.options.retry_interval)  # waiting for the system to settle down
                 self.results.done = self.results.total - self.results.failed
@@ -1985,13 +2060,18 @@ class TwisterRunner:
             else:
                 self.results.done = self.results.filtered_static + self.results.skipped
 
-            self.execute(processing_queue, processing_ready)
+            aborted = self.execute(processing_queue, processing_ready) is True
 
             for inst in processing_ready.values():
                 inst.metrics["handler_time"] = inst.execution_time
                 self.instances[inst.name] = inst
 
-            print("")
+            if console_ui is None:
+                print("")
+
+            if aborted:
+                # The user interrupted the run; do not start retry iterations.
+                break
 
             retry_errors = False
             if self.results.error and self.options.retry_build_errors:
@@ -2001,13 +2081,31 @@ class TwisterRunner:
             if retries == 0 or ( self.results.failed == 0 and not retry_errors):
                 break
 
+        if monitor:
+            monitor.finish()
+        if console_ui_thread and console_ui_thread.is_alive():
+            if aborted or not sys.stdout.isatty():
+                # The run was interrupted (or the terminal went away): shut
+                # the dashboard down instead of waiting for a keypress.
+                console_ui.stop_requested.set()
+                console_ui_thread.join(timeout=5)
+            else:
+                # Leave the dashboard up so failures can be inspected; the
+                # user exits it with 'q', then reports are written as usual.
+                # A Ctrl-C here counts as that exit, not as a hang.
+                try:
+                    console_ui_thread.join()
+                except KeyboardInterrupt:
+                    console_ui.stop_requested.set()
+                    console_ui_thread.join(timeout=5)
+
         self.show_brief()
 
     def update_counting_before_pipeline(self):
         '''
-        Updating counting before pipeline is necessary because statically filterd
+        Updating counting before pipeline is necessary because statically filtered
         test instance never enter the pipeline. While some pipeline output needs
-        the static filter stats. So need to prepare them before pipline starts.
+        the static filter stats. So need to prepare them before pipeline starts.
         '''
         for instance in self.instances.values():
             if instance.status == TwisterStatus.FILTER and instance.reason != 'runtime filter':
@@ -2071,7 +2169,14 @@ class TwisterRunner:
                         expr_parser.reserved.keys()
                     )
 
-                if test_only and instance.run:
+                if not instance.testsuite.build:
+                    if instance.run:
+                        processing_queue.append({"op": "run", "test": instance})
+                    else:
+                        instance.status = TwisterStatus.NOTRUN
+                        instance.reason = "Nothing to build"
+                        processing_queue.append({"op": "report", "test": instance})
+                elif test_only and instance.run:
                     processing_queue.append({"op": "run", "test": instance})
                 elif instance.filter_stages and "full" not in instance.filter_stages:
                     processing_queue.append({"op": "filter", "test": instance})
@@ -2093,8 +2198,14 @@ class TwisterRunner:
                 break
             else:
                 instance: TestInstance = task['test']
+                op = task.get('op')
                 pb = ProjectBuilder(instance, self.env, self.jobserver)
+                self._emit_event('op_start', op, instance)
+                op_start_time = time.time()
                 pb.process(processing_queue, processing_ready, task, lock, results)
+                self._emit_event(
+                    'op_done', op, pb.instance, duration=time.time() - op_start_time
+                )
                 if (
                     self.env.options.quit_on_failure
                     and pb.instance.status in [TwisterStatus.FAIL, TwisterStatus.ERROR]
@@ -2118,7 +2229,11 @@ class TwisterRunner:
             logger.error(f"General exception: {e}\n{traceback.format_exc()}")
             sys.exit(1)
 
-    def execute(self, processing_queue: deque, processing_ready: dict[str, TestInstance]):
+    def execute(self, processing_queue: deque, processing_ready: dict[str, TestInstance]) -> bool:
+        '''Run the worker processes to completion.
+
+        Returns True if the execution was interrupted by the user.
+        '''
         lock = Lock()
         logger.info("Adding tasks to the queue...")
         self.add_tasks_to_queue(processing_queue, self.options.build_only, self.options.test_only,
@@ -2146,6 +2261,8 @@ class TwisterRunner:
             logger.info("Execution interrupted")
             for p in processes:
                 p.terminate()
+            return True
+        return False
 
     @staticmethod
     def get_cmake_filter_stages(filt, logic_keys):
@@ -2166,7 +2283,7 @@ class TwisterRunner:
         # Remove brackets
         filt = filt.replace("(", "")
         filt = filt.replace(")", "")
-        # Splite by whitespaces
+        # Split by whitespaces
         filt = filt.split()
         for expression in filt:
             if expression.startswith("dt_"):

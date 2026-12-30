@@ -7,8 +7,8 @@
 /dts-v1/;
 #include <st/u3/stm32u385Xg.dtsi>
 #include <st/u3/stm32u385rgtxq-pinctrl.dtsi>
-#include "arduino_r3_connector.dtsi"
 #include <zephyr/dt-bindings/input/input-event-codes.h>
+/* arduino R3 connector is included by board revision specific overlays */
 
 / {
 	model = "STMicroelectronics STM32U385RG-NUCLEO-Q board";
@@ -21,6 +21,7 @@
 		zephyr,flash = &flash0;
 		zephyr,shell-uart = &usart1;
 		zephyr,sram = &sram0;
+		zephyr,system-timer = &lptim1;
 	};
 
 	leds: leds {
@@ -28,7 +29,7 @@
 
 		green_led_2: led_2 {
 			gpios = <&gpioa 5 GPIO_ACTIVE_HIGH>;
-			label = "User LD4";
+			label = "User LD2";
 		};
 	};
 
@@ -149,6 +150,10 @@
 	status = "okay";
 };
 
+&adc12_common {
+	status = "okay";
+};
+
 &adc1 {
 	pinctrl-0 = <&adc1_in1_pc0>;
 	pinctrl-names = "default";
@@ -170,18 +175,30 @@
 &i2c1 {
 	pinctrl-0 = <&i2c1_scl_pb6 &i2c1_sda_pb7>;
 	pinctrl-names = "default";
+	scl-gpios = <&gpiob 6 GPIO_ACTIVE_HIGH>;
+	sda-gpios = <&gpiob 7 GPIO_ACTIVE_HIGH>;
 	status = "okay";
 };
 
 &i2c2 {
 	pinctrl-0 = <&i2c2_scl_pb13 &i2c2_sda_pb14>;
 	pinctrl-names = "default";
+	scl-gpios = <&gpiob 13 GPIO_ACTIVE_HIGH>;
+	sda-gpios = <&gpiob 14 GPIO_ACTIVE_HIGH>;
 	status = "okay";
 };
 
 &rng {
 	clocks = <&rcc STM32_CLOCK(AHB2, 18)>,
 		 <&rcc STM32_SRC_MSIK RNG_SEL(1)>;
+	status = "okay";
+};
+
+&aes {
+	status = "okay";
+};
+
+&hash {
 	status = "okay";
 };
 
@@ -232,6 +249,18 @@ zephyr_udc0: &usb {
 	};
 };
 
+&lptim1 {
+	clocks = <&rcc STM32_CLOCK(APB3, 11)>,
+		 <&rcc STM32_SRC_LSE LPTIM1_SEL(3)>;
+	status = "okay";
+};
+
 &crc {
+	status = "okay";
+};
+
+&i3c1 {
+	pinctrl-0 = <&i3c1_scl_pb2 &i3c1_sda_pc1>;
+	pinctrl-names = "default";
 	status = "okay";
 };

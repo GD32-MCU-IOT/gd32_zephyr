@@ -230,6 +230,9 @@ struct bt_hci_cmd_hdr {
 						  BT_LE_FEAT_BIT_PHY_CODED)
 #define BT_FEAT_LE_PRIVACY(feat)                  BT_LE_FEAT_TEST(feat, \
 						  BT_LE_FEAT_BIT_PRIVACY)
+/** Test if the Extended Scanner Filter Policies feature is supported */
+#define BT_FEAT_LE_EXT_SCAN(feat)                 BT_LE_FEAT_TEST(feat, \
+						  BT_LE_FEAT_BIT_EXT_SCAN)
 #define BT_FEAT_LE_EXT_ADV(feat)                  BT_LE_FEAT_TEST(feat, \
 						  BT_LE_FEAT_BIT_EXT_ADV)
 #define BT_FEAT_LE_EXT_PER_ADV(feat)              BT_LE_FEAT_TEST(feat, \
@@ -547,6 +550,53 @@ struct bt_hci_rp_pin_code_neg_reply {
 	uint8_t   status;
 	bt_addr_t bdaddr;
 } __packed;
+
+/** HCI Change Connection Packet Type opcode */
+#define BT_HCI_OP_CHANGE_CONN_PACKET_TYPE       BT_OP(BT_OGF_LINK_CTRL, 0x000f) /* 0x040f */
+/** HCI Change Connection Packet Type command parameters */
+struct bt_hci_cp_change_conn_packet_type {
+	/** Connection handle */
+	uint16_t handle;
+	/** Packet type bitmask */
+	uint16_t packet_type;
+} __packed;
+
+/* ACL packet type bits for HCI_Change_Connection_Packet_Type command.
+ * BR packet types (set bit = may be used):
+ *   See Core Spec v6.0, Vol 4, Part E, Section 7.1.14
+ * EDR packet types (set bit = shall NOT be used):
+ *   Note: EDR bits use reverse logic compared to BR bits.
+ */
+/** 2-DH1 shall not be used */
+#define BT_HCI_ACL_PKT_TYPE_NO_2DH1            BIT(1)
+/** 3-DH1 shall not be used */
+#define BT_HCI_ACL_PKT_TYPE_NO_3DH1            BIT(2)
+/** DM1 may be used */
+#define BT_HCI_ACL_PKT_TYPE_DM1                BIT(3)
+/** DH1 may be used */
+#define BT_HCI_ACL_PKT_TYPE_DH1                BIT(4)
+/** 2-DH3 shall not be used */
+#define BT_HCI_ACL_PKT_TYPE_NO_2DH3            BIT(8)
+/** 3-DH3 shall not be used */
+#define BT_HCI_ACL_PKT_TYPE_NO_3DH3            BIT(9)
+/** DM3 may be used */
+#define BT_HCI_ACL_PKT_TYPE_DM3                BIT(10)
+/** DH3 may be used */
+#define BT_HCI_ACL_PKT_TYPE_DH3                BIT(11)
+/** 2-DH5 shall not be used */
+#define BT_HCI_ACL_PKT_TYPE_NO_2DH5            BIT(12)
+/** 3-DH5 shall not be used */
+#define BT_HCI_ACL_PKT_TYPE_NO_3DH5            BIT(13)
+/** DM5 may be used */
+#define BT_HCI_ACL_PKT_TYPE_DM5                BIT(14)
+/** DH5 may be used */
+#define BT_HCI_ACL_PKT_TYPE_DH5                BIT(15)
+
+/** Bitmask of all BR basic rate ACL packet types */
+#define BT_HCI_ACL_PKT_TYPE_BR_MASK \
+	(BT_HCI_ACL_PKT_TYPE_DM1 | BT_HCI_ACL_PKT_TYPE_DH1 | \
+	 BT_HCI_ACL_PKT_TYPE_DM3 | BT_HCI_ACL_PKT_TYPE_DH3 | \
+	 BT_HCI_ACL_PKT_TYPE_DM5 | BT_HCI_ACL_PKT_TYPE_DH5)
 
 #define BT_HCI_OP_AUTH_REQUESTED                BT_OP(BT_OGF_LINK_CTRL, 0x0011) /* 0x0411 */
 struct bt_hci_cp_auth_requested {
@@ -1011,23 +1061,24 @@ struct bt_hci_rp_configure_data_path {
 } __packed;
 
 /* HCI version from Assigned Numbers */
-#define BT_HCI_VERSION_1_0B                     0
-#define BT_HCI_VERSION_1_1                      1
-#define BT_HCI_VERSION_1_2                      2
-#define BT_HCI_VERSION_2_0                      3
-#define BT_HCI_VERSION_2_1                      4
-#define BT_HCI_VERSION_3_0                      5
-#define BT_HCI_VERSION_4_0                      6
-#define BT_HCI_VERSION_4_1                      7
-#define BT_HCI_VERSION_4_2                      8
-#define BT_HCI_VERSION_5_0                      9
-#define BT_HCI_VERSION_5_1                      10
-#define BT_HCI_VERSION_5_2                      11
-#define BT_HCI_VERSION_5_3                      12
-#define BT_HCI_VERSION_5_4                      13
-#define BT_HCI_VERSION_6_0                      14
-#define BT_HCI_VERSION_6_1                      15
-#define BT_HCI_VERSION_6_2                      16
+#define BT_HCI_VERSION_1_0B                     0  /**< 1.0b */
+#define BT_HCI_VERSION_1_1                      1  /**< 1.1  */
+#define BT_HCI_VERSION_1_2                      2  /**< 1.2  */
+#define BT_HCI_VERSION_2_0                      3  /**< 2.0  */
+#define BT_HCI_VERSION_2_1                      4  /**< 2.1  */
+#define BT_HCI_VERSION_3_0                      5  /**< 3.0  */
+#define BT_HCI_VERSION_4_0                      6  /**< 4.0  */
+#define BT_HCI_VERSION_4_1                      7  /**< 4.1  */
+#define BT_HCI_VERSION_4_2                      8  /**< 4.2  */
+#define BT_HCI_VERSION_5_0                      9  /**< 5.0  */
+#define BT_HCI_VERSION_5_1                      10 /**< 5.1  */
+#define BT_HCI_VERSION_5_2                      11 /**< 5.2  */
+#define BT_HCI_VERSION_5_3                      12 /**< 5.3  */
+#define BT_HCI_VERSION_5_4                      13 /**< 5.4  */
+#define BT_HCI_VERSION_6_0                      14 /**< 6.0  */
+#define BT_HCI_VERSION_6_1                      15 /**< 6.1  */
+#define BT_HCI_VERSION_6_2                      16 /**< 6.2  */
+#define BT_HCI_VERSION_6_3                      17 /**< 6.3  */
 
 #define BT_HCI_OP_READ_LOCAL_VERSION_INFO       BT_OP(BT_OGF_INFO, 0x0001) /* 0x1001 */
 struct bt_hci_rp_read_local_version_info {
@@ -1421,8 +1472,10 @@ struct bt_hci_rp_le_rand {
 #define BT_HCI_OP_LE_START_ENCRYPTION           BT_OP(BT_OGF_LE, 0x0019) /* 0x2019 */
 struct bt_hci_cp_le_start_encryption {
 	uint16_t handle;
-	uint64_t rand;
-	uint16_t ediv;
+	/** 64-bit random number for LTK identification. */
+	uint8_t  rand[8];
+	/** 16-bit encrypted diversifier for LTK identification. */
+	uint8_t  ediv[2];
 	uint8_t  ltk[16];
 } __packed;
 
@@ -1706,6 +1759,11 @@ struct bt_hci_cp_le_set_adv_set_random_addr {
 #define BT_HCI_LE_ADV_SCAN_REQ_ENABLE  1
 #define BT_HCI_LE_ADV_SCAN_REQ_DISABLE 0
 
+/** Minimum advertising TX power in dBm (Core Spec Vol 4, Part E, 7.8.53). */
+#define BT_HCI_LE_ADV_TX_POWER_MIN     -127
+/** Maximum advertising TX power in dBm (Core Spec Vol 4, Part E, 7.8.53). */
+#define BT_HCI_LE_ADV_TX_POWER_MAX      20
+/** Advertising TX power: no preference, let the controller choose. */
 #define BT_HCI_LE_ADV_TX_POWER_NO_PREF 0x7F
 
 #define BT_HCI_LE_ADV_HANDLE_MAX       0xEF
@@ -3303,6 +3361,18 @@ struct bt_hci_evt_data_buf_overflow {
 	uint8_t  link_type;
 } __packed;
 
+/** HCI Connection Packet Type Changed event. */
+#define BT_HCI_EVT_CONN_PKT_TYPE_CHANGED        0x1d
+/** HCI Connection Packet Type Changed event parameters. */
+struct bt_hci_evt_conn_pkt_type_changed {
+	/** HCI status. */
+	uint8_t  status;
+	/** Connection handle. */
+	uint16_t handle;
+	/** Packet type bitmask. */
+	uint16_t packet_type;
+} __packed;
+
 #define BT_HCI_EVT_INQUIRY_RESULT_WITH_RSSI     0x22
 struct bt_hci_evt_inquiry_result_with_rssi {
 	bt_addr_t addr;
@@ -3551,8 +3621,10 @@ struct bt_hci_evt_le_remote_feat_complete {
 #define BT_HCI_EVT_LE_LTK_REQUEST               0x05
 struct bt_hci_evt_le_ltk_request {
 	uint16_t handle;
-	uint64_t rand;
-	uint16_t ediv;
+	/** 64-bit random number used to identify the LTK. */
+	uint8_t  rand[8];
+	/** 16-bit encrypted diversifier used to identify the LTK. */
+	uint8_t  ediv[2];
 } __packed;
 
 #define BT_HCI_EVT_LE_CONN_PARAM_REQ            0x06
@@ -3783,6 +3855,27 @@ struct bt_hci_evt_le_past_received {
 	uint16_t     interval;
 	uint8_t      clock_accuracy;
 } __packed;
+
+/** Minimum sync delay for CIGs as defined by 7.7.65.25 LE CIS Established event */
+#define BT_HCI_LE_CIG_SYNC_DELAY_MIN           0x0000F2U
+/** Maximum sync delay for CIGs as defined by 7.7.65.25 LE CIS Established event */
+#define BT_HCI_LE_CIG_SYNC_DELAY_MAX           0x7FFFFFU
+/** Minimum sync delay for CISs as defined by 7.7.65.25 LE CIS Established event */
+#define BT_HCI_LE_CIS_SYNC_DELAY_MIN           0x0000F2U
+/** Maximum sync delay for CISs as defined by 7.7.65.25 LE CIS Established event */
+#define BT_HCI_LE_CIS_SYNC_DELAY_MAX           0x7FFFFFU
+/** Minimum transport latency central to peripheral as defined by 7.7.65.25 LE CIS Established event
+ */
+#define BT_HCI_LE_TRANSPORT_LATENCY_C_TO_P_MIN 0x0000F2U
+/** Maximum transport latency central to peripheral as defined by 7.7.65.25 LE CIS Established event
+ */
+#define BT_HCI_LE_TRANSPORT_LATENCY_C_TO_P_MAX 0x7FFFFFU
+/** Minimum transport latency peripheral to central as defined by 7.7.65.25 LE CIS Established event
+ */
+#define BT_HCI_LE_TRANSPORT_LATENCY_P_TO_C_MIN 0x0000F2U
+/** Maximum transport latency peripheral to central as defined by 7.7.65.25 LE CIS Established event
+ */
+#define BT_HCI_LE_TRANSPORT_LATENCY_P_TO_C_MAX 0x7FFFFFU
 
 #define BT_HCI_EVT_LE_CIS_ESTABLISHED           0x19
 struct bt_hci_evt_le_cis_established {
@@ -4457,6 +4550,8 @@ struct bt_hci_evt_le_conn_rate_change {
 #define BT_EVT_MASK_LINK_KEY_REQ                 BT_EVT_BIT(22)
 #define BT_EVT_MASK_LINK_KEY_NOTIFY              BT_EVT_BIT(23)
 #define BT_EVT_MASK_DATA_BUFFER_OVERFLOW         BT_EVT_BIT(25)
+/** Event mask bit for Connection Packet Type Changed event. */
+#define BT_EVT_MASK_CONN_PKT_TYPE_CHANGED        BT_EVT_BIT(28)
 #define BT_EVT_MASK_INQUIRY_RESULT_WITH_RSSI     BT_EVT_BIT(33)
 #define BT_EVT_MASK_REMOTE_EXT_FEATURES          BT_EVT_BIT(34)
 #define BT_EVT_MASK_SYNC_CONN_COMPLETE           BT_EVT_BIT(43)
@@ -4587,6 +4682,7 @@ struct bt_hci_evt_le_conn_rate_change {
 #define BT_HCI_ERR_LINK_KEY_CANNOT_BE_CHANGED   0x26
 #define BT_HCI_ERR_REQUESTED_QOS_NOT_SUPPORTED  0x27
 #define BT_HCI_ERR_INSTANT_PASSED               0x28
+/** Pairing with Unit Key Not Supported. This error is only valid for BR/EDR. */
 #define BT_HCI_ERR_PAIRING_NOT_SUPPORTED        0x29
 #define BT_HCI_ERR_DIFF_TRANS_COLLISION         0x2a
 #define BT_HCI_ERR_QOS_UNACCEPTABLE_PARAM       0x2c

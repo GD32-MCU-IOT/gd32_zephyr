@@ -3,3 +3,4 @@
 
 zephyr_include_directories(.)
 zephyr_sources_ifdef(CONFIG_CACHE_MANAGEMENT gd32_cache.c)
+zephyr_sources_ifdef(CONFIG_SOC_FAMILY_GD_GD32_HAS_BACKUP_DOMAIN_PROTECTION gd32_backup_domain.c)

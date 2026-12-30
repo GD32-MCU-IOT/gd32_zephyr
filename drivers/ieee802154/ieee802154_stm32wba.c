@@ -56,8 +56,11 @@ LOG_MODULE_REGISTER(LOG_MODULE_NAME, LOG_LEVEL);
 #endif /* SUPPORT_RADIO_SECURITY_OT_1_2 */
 
 extern uint32_t llhwc_cmn_is_dp_slp_enabled(void);
+extern bool standby_entered;
 
 static struct stm32wba_802154_data_t stm32wba_802154_data;
+static volatile bool stm32wba_tx_wait_pending;
+static volatile bool stm32wba_tx_abort_on_reset;
 
 /* driver-allocated attribute memory - constant across all driver instances */
 IEEE802154_DEFINE_PHY_SUPPORTED_CHANNELS(drv_attr, 11, 26);
@@ -117,6 +120,15 @@ static void stm32wba_802154_rx_thread(void *arg1, void *arg2, void *arg3)
 
 		__ASSERT_NO_MSG(rx_frame->psdu != NULL);
 
+		/* The length is supplied by the radio firmware; reject one that
+		 * cannot hold the FCS before subtracting it.
+		 */
+		if (rx_frame->length < IEEE802154_FCS_LENGTH) {
+			LOG_ERR("Invalid frame length %u", rx_frame->length);
+			rx_frame->psdu = NULL;
+			continue;
+		}
+
 		/* Depending on the net L2 layer, the FCS may be included in length or not */
 		if (IS_ENABLED(CONFIG_IEEE802154_L2_PKT_INCL_FCS)) {
 			pkt_len = rx_frame->length;
@@ -125,7 +137,11 @@ static void stm32wba_802154_rx_thread(void *arg1, void *arg2, void *arg3)
 		}
 
 #if defined(CONFIG_NET_BUF_DATA_SIZE)
-		__ASSERT_NO_MSG(pkt_len <= CONFIG_NET_BUF_DATA_SIZE);
+		if (pkt_len > CONFIG_NET_BUF_DATA_SIZE) {
+			LOG_ERR("Frame too long: %u", pkt_len);
+			rx_frame->psdu = NULL;
+			continue;
+		}
 #endif
 
 		LOG_DBG("Frame received - sequence nb: %u, length: %u", rx_frame->psdu[2],
@@ -257,6 +273,14 @@ static int stm32wba_802154_configure_extended(enum ieee802154_stm32wba_config_ty
 
 	case IEEE802154_STM32WBA_CONFIG_RADIO_RESET:
 		LOG_DBG("Setting RADIO_RESET");
+		/* Unblock any waiter and mark current TX as aborted. */
+		stm32wba_tx_abort_on_reset = true;
+		stm32wba_tx_wait_pending = false;
+		stm32wba_802154_data.tx_result = STM32WBA_802154_RAL_ERROR_ABORT;
+		stm32wba_802154_data.tx_psdu_from_tx_done = false;
+		stm32wba_802154_data.ack_frame.psdu = NULL;
+		stm32wba_802154_data.ack_frame.length = 0;
+
 		ret = stm32wba_802154_ral_radio_reset();
 		if (ret != STM32WBA_802154_RAL_ERROR_NONE) {
 			return -EIO;
@@ -353,7 +377,6 @@ static enum ieee802154_hw_caps stm32wba_802154_get_capabilities(const struct dev
 #if (SUPPORT_RADIO_SECURITY_OT_1_2 == 1)
 		IEEE802154_HW_TX_SEC |
 #endif
-		IEEE802154_HW_SLEEP_TO_TX |
 		IEEE802154_RX_ON_WHEN_IDLE;
 }
 
@@ -566,9 +589,14 @@ static int stm32wba_802154_tx(const struct device *dev,
 	}
 
 	memcpy(stm32wba_802154_data.tx_psdu, payload, payload_len);
+	stm32wba_802154_data.tx_psdu_len = payload_len;
+	stm32wba_802154_data.tx_psdu_from_tx_done = false;
+	stm32wba_tx_abort_on_reset = false;
 
 	/* Reset semaphore in case ACK was received after timeout */
 	k_sem_reset(&stm32wba_802154_data.tx_wait);
+
+	stm32wba_tx_wait_pending = true;
 
 	switch (mode) {
 	case IEEE802154_TX_MODE_DIRECT:
@@ -592,6 +620,7 @@ static int stm32wba_802154_tx(const struct device *dev,
 	}
 
 	if (err != STM32WBA_802154_RAL_ERROR_NONE) {
+		stm32wba_tx_wait_pending = false;
 		LOG_ERR("Cannot send frame");
 		return -EIO;
 	}
@@ -600,6 +629,14 @@ static int stm32wba_802154_tx(const struct device *dev,
 
 	/* Wait for the callback from the radio driver. */
 	k_sem_take(&stm32wba_802154_data.tx_wait, K_FOREVER);
+
+	stm32wba_tx_wait_pending = false;
+
+	/* Propagate tx_done frame updates whenever callback provides frame bytes. */
+	if (stm32wba_802154_data.tx_psdu_from_tx_done &&
+	    (stm32wba_802154_data.tx_psdu_len <= payload_len)) {
+		memcpy(payload, stm32wba_802154_data.tx_psdu, stm32wba_802154_data.tx_psdu_len);
+	}
 
 	LOG_DBG("Transmit done, result: %d", stm32wba_802154_data.tx_result);
 
@@ -730,7 +767,7 @@ static void stm32wba_802154_iface_init(struct net_if *iface)
 		.stm32wba_802154_ral_cbk_tx_ack_started = stm32wba_802154_tx_ack_started,
 	};
 
-	link_layer_register_isr(false);
+	link_layer_register_isr();
 
 #if !defined(CONFIG_NET_L2_CUSTOM_IEEE802154_STM32WBA)
 	ll_sys_thread_init();
@@ -941,6 +978,12 @@ static int stm32wba_802154_configure(const struct device *dev,
 		stm32wba_802154_data.rx_on_when_idle = config->rx_on_when_idle;
 		stm32wba_802154_ral_set_continuous_reception(config->rx_on_when_idle);
 		break;
+#ifdef CONFIG_IEEE802154_STM32WBA_CSMA_CA_ENABLED
+	case IEEE802154_CONFIG_CSMA_CA_BACKOFFS:
+		LOG_DBG("Setting MAX_CSMA_BACKOFF: %u", config->csma_ca_backoffs);
+		stm32wba_802154_ral_set_max_csma_backoff(config->csma_ca_backoffs);
+		break;
+#endif
 #if (SUPPORT_RADIO_SECURITY_OT_1_2 == 1)
 	case IEEE802154_CONFIG_FRAME_COUNTER_IF_LARGER:
 		stm32wba_802154_ral_set_mac_frame_counter_if_larger(config->frame_counter);
@@ -1038,6 +1081,18 @@ static void stm32wba_802154_transmit_done(
 {
 	ARG_UNUSED(p_frame);
 
+	/* Ignore stale completion after reset, or completion with no active waiter. */
+	if (stm32wba_tx_abort_on_reset || !stm32wba_tx_wait_pending) {
+		return;
+	}
+
+	if (p_frame != NULL) {
+		memcpy(stm32wba_802154_data.tx_psdu, p_frame, stm32wba_802154_data.tx_psdu_len);
+		stm32wba_802154_data.tx_psdu_from_tx_done = true;
+	} else {
+		stm32wba_802154_data.tx_psdu_from_tx_done = false;
+	}
+
 	stm32wba_802154_data.tx_result = error;
 	stm32wba_802154_data.tx_frame_is_secured = p_metadata->is_secured;
 	stm32wba_802154_data.tx_frame_mac_hdr_rdy = p_metadata->dynamic_data_is_set;
@@ -1103,12 +1158,12 @@ static int radio_pm_action(const struct device *dev, enum pm_device_action actio
 	case PM_DEVICE_ACTION_RESUME:
 		LL_AHB5_GRP1_EnableClock(LL_AHB5_GRP1_PERIPH_RADIO);
 #if defined(CONFIG_PM_S2RAM)
-		if (ll_sys_dp_slp_get_state() == LL_SYS_DP_SLP_ENABLED) {
-			if (LL_PWR_IsActiveFlag_SB() == 1U) {
-				/* Restore NVIC configuration for radio */
-				link_layer_register_isr(true);
-				ll_sys_dp_slp_exit();
-			}
+		if (standby_entered) {
+			/* Restore NVIC configuration for radio */
+			link_layer_register_isr();
+		}
+		if (ll_sys_dp_slp_exit() != LL_SYS_OK) {
+			LOG_ERR("Failed to exit low-power sleep mode");
 		}
 #endif /* CONFIG_PM_S2RAM */
 		LINKLAYER_PLAT_NotifyWFIExit();

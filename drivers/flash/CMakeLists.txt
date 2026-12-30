@@ -25,6 +25,7 @@ zephyr_library_sources_ifdef(CONFIG_USERSPACE flash_handlers.c)
 
 # zephyr-keep-sorted-start
 zephyr_library_sources_ifdef(CONFIG_FLASH_ADI_MAX32_SPIXF flash_max32_spixf_nor.c)
+zephyr_library_sources_ifdef(CONFIG_FLASH_AESC flash_aesc.c)
 zephyr_library_sources_ifdef(CONFIG_FLASH_AMBIQ flash_ambiq.c)
 zephyr_library_sources_ifdef(CONFIG_FLASH_ANDES_QSPI flash_andes_qspi.c)
 zephyr_library_sources_ifdef(CONFIG_FLASH_ANDES_QSPI_XIP flash_andes_qspi_xip.c)
@@ -33,8 +34,11 @@ zephyr_library_sources_ifdef(CONFIG_FLASH_CDNS_NAND flash_cadence_nand.c flash_c
 zephyr_library_sources_ifdef(CONFIG_FLASH_GD32_OSPI flash_gd32_ospi.c)
 zephyr_library_sources_ifdef(CONFIG_FLASH_GD32_QSPI flash_gd32_qspi.c)
 zephyr_library_sources_ifdef(CONFIG_FLASH_INFINEON_CAT1 flash_infineon.c)
-zephyr_library_sources_ifdef(CONFIG_FLASH_INFINEON_PSOC4 flash_infineon_pdl.c)
+zephyr_library_sources_ifdef(CONFIG_FLASH_INFINEON_PDL flash_infineon_pdl.c)
+zephyr_library_sources_ifdef(CONFIG_FLASH_INTEL_PFLASH_CFI01 flash_intel_pflash_cfi01.c)
 zephyr_library_sources_ifdef(CONFIG_FLASH_MCHP_NVMCTRL_G1 flash_mchp_nvmctrl_g1.c)
+zephyr_library_sources_ifdef(CONFIG_FLASH_MCHP_NVMCTRL_G2 flash_mchp_nvmctrl_g2.c)
+zephyr_library_sources_ifdef(CONFIG_FLASH_MCHP_NVMCTRL_G3 flash_mchp_nvmctrl_g3.c)
 zephyr_library_sources_ifdef(CONFIG_FLASH_MCUX_FLEXSPI_HYPERFLASH flash_mcux_flexspi_hyperflash.c)
 zephyr_library_sources_ifdef(CONFIG_FLASH_MCUX_FLEXSPI_MX25UM51345G flash_mcux_flexspi_mx25um51345g.c)
 zephyr_library_sources_ifdef(CONFIG_FLASH_MCUX_FLEXSPI_NAND flash_mcux_flexspi_nand.c)
@@ -53,11 +57,16 @@ zephyr_library_sources_ifdef(CONFIG_FLASH_RENESAS_RZ_QSPI_SPIBSC flash_renesas_r
 zephyr_library_sources_ifdef(CONFIG_FLASH_RENESAS_RZ_QSPI_XSPI flash_renesas_rz_qspi.c)
 zephyr_library_sources_ifdef(CONFIG_FLASH_RPI_PICO flash_rpi_pico.c)
 zephyr_library_sources_ifdef(CONFIG_FLASH_S3AXX04 flash_s3axx04.c)
+zephyr_library_sources_ifdef(CONFIG_FLASH_SEMIHOST flash_semihost.c)
 zephyr_library_sources_ifdef(CONFIG_FLASH_SF32LB_MPI_QSPI_NOR flash_sf32lb_mpi_qspi_nor.c)
+zephyr_library_sources_ifdef(CONFIG_FLASH_SOC_CH32V flash_ch32v.c)
+zephyr_library_sources_ifdef(CONFIG_FLASH_SOC_LPC84X_IAP soc_flash_lpc84x_iap.c)
 zephyr_library_sources_ifdef(CONFIG_FLASH_STM32_OSPI flash_stm32_ospi.c)
 zephyr_library_sources_ifdef(CONFIG_FLASH_STM32_QSPI flash_stm32_qspi.c)
 zephyr_library_sources_ifdef(CONFIG_FLASH_STM32_XSPI flash_stm32_xspi.c)
 zephyr_library_sources_ifdef(CONFIG_NORDIC_QSPI_NOR nrf_qspi_nor.c)
+zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_AMEBA flash_ameba.c)
+zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_BEE_NOR soc_flash_bee_nor.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_BFLB flash_bflb.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_CC13XX_CC26XX soc_flash_cc13xx_cc26xx.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_CC23X0 soc_flash_cc23x0.c)
@@ -74,6 +83,7 @@ zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_NRF_MRAMC soc_flash_nrf_mramc.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_NRF_RRAM soc_flash_nrf_rram.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_NUMAKER soc_flash_numaker.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_NUMAKER_RMC soc_flash_numaker_rmc.c)
+zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_RENESAS_RA_HP soc_flash_renesas_ra_hp.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_RENESAS_RA_LP soc_flash_renesas_ra_lp.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_RENESAS_RA_MRAM soc_flash_renesas_ra_mram.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_RENESAS_RX soc_flash_renesas_rx.c)
@@ -83,6 +93,7 @@ zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_SAM flash_sam.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_SAM0 flash_sam0.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_SI32 flash_si32.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_SILABS_S2 soc_flash_silabs_series2.c)
+zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_SILABS_S3_EXTMEM soc_flash_silabs_series3_extmem.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_SILABS_SIWX91X soc_flash_silabs_siwx91x.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_SMARTBOND flash_smartbond.c)
 zephyr_library_sources_ifdef(CONFIG_SOC_FLASH_TELINK_B91 soc_flash_b91.c)
@@ -95,6 +106,7 @@ zephyr_library_sources_ifdef(CONFIG_SPI_NOR spi_nor.c)
 
 if(CONFIG_SOC_FAMILY_INFINEON_EDGE)
   zephyr_library_sources_ifdef(CONFIG_INFINEON_CAT1_QSPI_FLASH flash_infineon_serial_memory_qspi.c)
+  zephyr_library_sources_ifdef(CONFIG_FLASH_INFINEON_RRAM flash_infineon_rram.c)
 else()
   zephyr_library_sources_ifdef(CONFIG_INFINEON_CAT1_QSPI_FLASH flash_infineon_qspi.c)
 endif()
@@ -138,7 +150,7 @@ if(CONFIG_SOC_FLASH_STM32)
     else()
       zephyr_library_sources_ifdef(CONFIG_DT_HAS_ST_STM32_FLASH_CONTROLLER_ENABLED flash_stm32.c flash_stm32wbax.c)
     endif()
-  elseif(CONFIG_SOC_SERIES_STM32WB0X)
+  elseif(CONFIG_SOC_SERIES_STM32WB0X OR CONFIG_SOC_SERIES_STM32WL3X)
     zephyr_library_sources_ifdef(CONFIG_DT_HAS_ST_STM32WB0_FLASH_CONTROLLER_ENABLED flash_stm32wb0x.c)
   else()
     if(CONFIG_DT_HAS_ST_STM32_FLASH_CONTROLLER_ENABLED)
@@ -161,6 +173,20 @@ if(CONFIG_SOC_FLASH_STM32)
   endif()
 endif()
 
+if(CONFIG_FLASH_STM32_XSPI_RAM_RELOCATION)
+  zephyr_code_relocate(FILES flash_stm32_xspi.c LOCATION RAM_TEXT_RODATA NOKEEP)
+  zephyr_code_relocate(FILES ${ZEPHYR_BASE}/soc/st/stm32/common/stm32_xspi_hal_timer.c LOCATION RAM_TEXT_RODATA NOKEEP)
+
+  # Relocate HAL XSPI and HAL timebase code to RAM for STM32N6 and STM32H7S series.
+  if(CONFIG_SOC_SERIES_STM32N6X)
+    zephyr_code_relocate(FILES ${ZEPHYR_HAL_STM32_MODULE_DIR}/stm32cube/stm32n6xx/drivers/src/stm32n6xx_hal_xspi.c LOCATION RAM_TEXT_RODATA NOKEEP)
+    zephyr_code_relocate(FILES ${ZEPHYR_HAL_STM32_MODULE_DIR}/stm32cube/stm32n6xx/drivers/src/stm32n6xx_hal.c LOCATION RAM_TEXT_RODATA NOKEEP)
+  elseif(CONFIG_SOC_SERIES_STM32H7RSX)
+    zephyr_code_relocate(FILES ${ZEPHYR_HAL_STM32_MODULE_DIR}/stm32cube/stm32h7rsxx/drivers/src/stm32h7rsxx_hal_xspi.c LOCATION RAM_TEXT_RODATA NOKEEP)
+    zephyr_code_relocate(FILES ${ZEPHYR_HAL_STM32_MODULE_DIR}/stm32cube/stm32h7rsxx/drivers/src/stm32h7rsxx_hal.c LOCATION RAM_TEXT_RODATA NOKEEP)
+  endif()
+endif()
+
 if(CONFIG_SOC_FLASH_GD32)
   zephyr_library_sources(flash_gd32.c)
 
@@ -178,6 +204,11 @@ endif()
 
 zephyr_library_include_directories_ifdef(
   CONFIG_FLASH_MCUX_FLEXSPI_NOR
+  ${ZEPHYR_BASE}/drivers/memc
+)
+
+zephyr_library_include_directories_ifdef(
+  CONFIG_FLASH_MCUX_FLEXSPI_NAND
   ${ZEPHYR_BASE}/drivers/memc
 )
 
@@ -223,10 +254,12 @@ if(CONFIG_SOC_FLASH_MCUX_C40 AND CONFIG_CODE_DATA_RELOCATION)
   endif()
 endif()
 
-if(CONFIG_SOC_FLASH_RENESAS_RA_HP)
-  zephyr_library_sources(soc_flash_renesas_ra_hp.c)
-  zephyr_library_sources_ifdef(CONFIG_FLASH_EX_OP_ENABLED soc_flash_renesas_ra_hp_ex_op.c)
-endif()
-
 # Do not use prologue and epilogue code that uses library function calls
 zephyr_library_compile_options_ifdef(CONFIG_FLASH_ANDES_QSPI_XIP -mno-save-restore)
+
+if(CONFIG_SOC_FLASH_BFLB)
+# JESD216 Will be used with XIP disabled if it is enabled
+  zephyr_code_relocate_ifdef(CONFIG_SOC_FLASH_BFLB FILES ${CMAKE_CURRENT_LIST_DIR}/jesd216.c
+    LOCATION RAM NOKEEP
+  )
+endif()

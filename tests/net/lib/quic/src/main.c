@@ -18,6 +18,7 @@ LOG_MODULE_REGISTER(net_test, CONFIG_QUIC_LOG_LEVEL);
 #include <zephyr/net/quic.h>
 
 #include "net_private.h"
+#include "pmtu.h"
 #include "quic_internal.h"
 #include "quic_stats.h"
 #include "quic_test.h"
@@ -34,6 +35,14 @@ LOG_MODULE_REGISTER(net_test, CONFIG_QUIC_LOG_LEVEL);
 
 #define REMOTE_ADDR_IPV4 "192.0.2.2"
 #define REMOTE_ADDR_IPV6 "2001:db8::2"
+
+#define QUIC_EXTERNAL_PSK_TAG 42426
+
+static const uint8_t quic_external_psk[] = {
+	0x61, 0x02, 0x33, 0x74, 0x95, 0xa6, 0x17, 0x28,
+	0x39, 0x4a, 0x5b, 0x6c, 0x7d, 0x8e, 0x9f, 0xb0,
+};
+static const uint8_t quic_external_psk_id[] = "quic-external-psk";
 
 static struct net_sockaddr_in local_addr_ipv4;
 static struct net_sockaddr_in6 local_addr_ipv6;
@@ -149,12 +158,27 @@ struct eth_fake_context {
 	uint8_t mac_address[6];
 };
 
-static struct eth_fake_context eth_fake_data;
+static struct eth_fake_context eth_fake_data = {
+	/* 00-00-5E-00-53-xx Documentation RFC 7042 */
+	.mac_address = { 0x00, 0x00, 0x5e, 0x00, 0x53, 0x00 }
+};
 
 static struct quic_endpoint *reset_test_ep(struct quic_endpoint *ep)
 {
+	/* A previous test that recorded an ack-eliciting packet may have left
+	 * the PTO timer armed, so ep->recovery.pto_work is still linked in the
+	 * system timeout list. Cancel it before memset(): wiping a delayable
+	 * work item out from under the timeout list leaves a dangling node that
+	 * faults when the timer subsystem next walks it. Safe on the first call
+	 * too -- a zeroed work item reads as inactive.
+	 */
+	k_work_cancel_delayable(&ep->recovery.pto_work);
+
 	memset(ep, 0, sizeof(*ep));
 	ep->sock = -1;
+	quic_recovery_init(ep);
+	k_mutex_init(&ep->pending.lock);
+	k_mutex_init(&ep->send_lock);
 
 	return ep;
 }
@@ -280,6 +304,18 @@ static void setup_certs(void)
 	if (ret < 0) {
 		LOG_ERR("Failed to register client private key: %d", ret);
 	}
+
+	ret = tls_credential_add(QUIC_EXTERNAL_PSK_TAG, TLS_CREDENTIAL_PSK,
+				 quic_external_psk, sizeof(quic_external_psk));
+	if (ret < 0) {
+		LOG_ERR("Failed to register QUIC PSK: %d", ret);
+	}
+
+	ret = tls_credential_add(QUIC_EXTERNAL_PSK_TAG, TLS_CREDENTIAL_PSK_ID,
+				 quic_external_psk_id, sizeof(quic_external_psk_id) - 1);
+	if (ret < 0) {
+		LOG_ERR("Failed to register QUIC PSK identity: %d", ret);
+	}
 }
 
 ZTEST(net_socket_quic, test_zzzzzz_must_be_the_last_test)
@@ -338,6 +374,8 @@ static void before(void *arg)
 	struct test_config *cfg = arg;
 	int ret;
 
+	quic_token_cache_clear();
+
 	ret = zsock_inet_pton(NET_AF_INET, LOCAL_ADDR_IPV4, &local_addr_ipv4.sin_addr);
 	zassert_equal(ret, 1, "Invalid local IPv4 address");
 
@@ -393,11 +431,16 @@ static void before(void *arg)
 #define MAX_WAIT_COUNT 3
 #define WAIT_DELAY_MS 100
 
+static void multi_server_cleanup(void);
+
 static void after(void *arg)
 {
 	struct test_config *cfg = arg;
 	int loop = MAX_WAIT_COUNT;
 	bool fail;
+
+	/* A test that failed half way did not get to stop its server */
+	multi_server_cleanup();
 
 	/* Wait a few iterations to allow any pending cleanup to complete */
 	while (loop-- > 0) {
@@ -457,6 +500,8 @@ static void after(void *arg)
 			cfg->endpoint_count);
 		test_failure = true;
 	}
+
+	quic_token_cache_clear();
 
 	cfg->stream_count = 0;
 	cfg->endpoint_count = 0;
@@ -547,23 +592,6 @@ static int max_quic_closed_context_id(const struct quic_closed_stats_snapshot *s
 	return max_id;
 }
 
-static uint16_t quic_sockaddr_port(const struct net_sockaddr_storage *addr)
-{
-	if (addr == NULL) {
-		return 0U;
-	}
-
-	if (addr->ss_family == NET_AF_INET6) {
-		return net_ntohs(net_sin6(net_sad(addr))->sin6_port);
-	}
-
-	if (addr->ss_family == NET_AF_INET) {
-		return net_ntohs(net_sin(net_sad(addr))->sin_port);
-	}
-
-	return 0U;
-}
-
 static size_t count_new_quic_closed_contexts(const struct quic_closed_stats_snapshot *snapshot,
 					     int baseline_id)
 {
@@ -584,6 +612,8 @@ static const struct quic_closed_context_stats *find_new_quic_closed_context_stat
 {
 	for (size_t i = 0; i < snapshot->count; i++) {
 		const struct quic_closed_context_stats *stats = &snapshot->entries[i];
+		uint16_t port;
+		int ret;
 
 		if (stats->id <= baseline_id) {
 			continue;
@@ -593,11 +623,13 @@ static const struct quic_closed_context_stats *find_new_quic_closed_context_stat
 			continue;
 		}
 
-		if (quic_sockaddr_port(&stats->local_addr) != local_port) {
+		ret = net_port_get(net_sad(&stats->local_addr), &port);
+		if (ret == 0 && port != local_port) {
 			continue;
 		}
 
-		if (quic_sockaddr_port(&stats->remote_addr) != remote_port) {
+		ret = net_port_get(net_sad(&stats->remote_addr), &port);
+		if (ret == 0 && port != remote_port) {
 			continue;
 		}
 
@@ -640,6 +672,75 @@ static void assert_quic_stats_no_errors(const struct net_stats_quic *stats, cons
 	zassert_equal(stats->alloc_failed, 0, "%s alloc_failed", who);
 }
 
+static size_t append_cid_transport_param(uint8_t *buf, size_t buf_len,
+					 uint64_t param_id,
+					 const uint8_t *cid, size_t cid_len)
+{
+	size_t pos = 0;
+	int ret;
+
+	ret = quic_put_varint(&buf[pos], buf_len - pos, param_id);
+	zassert_true(ret > 0, "Failed to encode transport param id %" PRIu64, param_id);
+	pos += ret;
+
+	ret = quic_put_varint(&buf[pos], buf_len - pos, cid_len);
+	zassert_true(ret > 0, "Failed to encode transport param len %zu", cid_len);
+	pos += ret;
+
+	zassert_true(pos + cid_len <= buf_len,
+		     "Transport param buffer too small (%zu > %zu)", pos + cid_len, buf_len);
+	memcpy(&buf[pos], cid, cid_len);
+	pos += cid_len;
+
+	return pos;
+}
+
+static size_t append_varint_transport_param(uint8_t *buf, size_t buf_len,
+					    uint64_t param_id, uint64_t value)
+{
+	uint8_t value_buf[8];
+	size_t pos = 0;
+	int ret;
+	int value_len;
+
+	ret = quic_put_varint(&buf[pos], buf_len - pos, param_id);
+	zassert_true(ret > 0, "Failed to encode transport param id %" PRIu64, param_id);
+	pos += ret;
+
+	value_len = quic_put_varint(value_buf, sizeof(value_buf), value);
+	zassert_true(value_len > 0, "Failed to encode transport param value %" PRIu64, value);
+
+	ret = quic_put_varint(&buf[pos], buf_len - pos, value_len);
+	zassert_true(ret > 0, "Failed to encode transport param value len %d", value_len);
+	pos += ret;
+
+	zassert_true(pos + value_len <= buf_len,
+		     "Transport param buffer too small (%zu > %zu)", pos + value_len, buf_len);
+	memcpy(&buf[pos], value_buf, value_len);
+	pos += value_len;
+
+	return pos;
+}
+
+static void build_test_retry_info(struct quic_long_header_info *info,
+				  uint8_t *packet,
+				  const uint8_t *src_conn_id,
+				  uint8_t src_conn_id_len,
+				  const uint8_t *token,
+				  size_t token_len)
+{
+	memset(info, 0, sizeof(*info));
+	memset(packet, 0, QUIC_AEAD_TAG_LEN);
+
+	info->packet = packet;
+	info->ptype = QUIC_PACKET_TYPE_RETRY;
+	info->src_conn_id = src_conn_id;
+	info->src_conn_id_len = src_conn_id_len;
+	info->token = token;
+	info->token_len = token_len;
+	info->total_len = QUIC_AEAD_TAG_LEN;
+}
+
 /* Test 010: Basic connection open/close */
 ZTEST(net_socket_quic, test_010_open_connection_and_close)
 {
@@ -668,6 +769,39 @@ ZTEST(net_socket_quic, test_010_open_connection_and_close)
 
 	zassert_equal(0, atomic_get(&ctx->refcount),
 		      "Invalid refcount %d after close", (int)atomic_get(&ctx->refcount));
+}
+
+ZTEST(net_socket_quic, test_015_alpn_list_must_leave_room_for_terminator)
+{
+	/* One more protocol than alpn_list can hold together with its NULL
+	 * terminator. Accepting this writes the terminator past the array.
+	 */
+	static const char * const too_many[ALPN_MAX_PROTOCOLS + 1] = {
+		[0 ... ALPN_MAX_PROTOCOLS] = "h3",
+	};
+	static const char * const just_right[ALPN_MAX_PROTOCOLS] = {
+		[0 ... ALPN_MAX_PROTOCOLS - 1] = "h3",
+	};
+	int sock;
+	int ret;
+
+	ret = quic_connection_open((struct net_sockaddr *)&remote_addr_ipv4,
+				   (struct net_sockaddr *)&local_addr_ipv4);
+	zassert_true(ret >= 0, "Failed to open QUIC connection (%d)", ret);
+	sock = ret;
+
+	ret = zsock_setsockopt(sock, ZSOCK_SOL_TLS, ZSOCK_TLS_ALPN_LIST,
+			       too_many, sizeof(too_many));
+	zassert_equal(ret, -1, "Oversized ALPN list must be rejected");
+	zassert_equal(errno, EINVAL, "Expected EINVAL, got %d", errno);
+
+	/* A full list that still leaves room for the terminator is fine. */
+	ret = zsock_setsockopt(sock, ZSOCK_SOL_TLS, ZSOCK_TLS_ALPN_LIST,
+			       just_right, sizeof(just_right));
+	zassert_equal(ret, 0, "Maximum sized ALPN list must be accepted (%d)", -errno);
+
+	ret = quic_connection_close(sock);
+	zassert_equal(0, ret, "Failed to close QUIC connection (%d)", ret);
 }
 
 /* Test 020: Stream open/close */
@@ -921,17 +1055,717 @@ ZTEST(net_socket_quic, test_080_frame_type_level_validation)
 	zassert_equal(ret, -ENOTSUP, "Unknown frame type must be rejected (%d)", ret);
 }
 
+ZTEST(net_socket_quic, test_081_0rtt_frame_type_level_validation)
+{
+	int ret;
+
+	ret = quic_validate_frame_type(QUIC_FRAME_TYPE_STREAM_BASE,
+					 QUIC_SECRET_LEVEL_EARLY);
+	zassert_equal(ret, 0, "STREAM must be allowed in 0-RTT (%d)", ret);
+
+	ret = quic_validate_frame_type(QUIC_FRAME_TYPE_MAX_DATA,
+					 QUIC_SECRET_LEVEL_EARLY);
+	zassert_equal(ret, 0, "MAX_DATA must be allowed in 0-RTT (%d)", ret);
+
+	ret = quic_validate_frame_type(QUIC_FRAME_TYPE_PATH_CHALLENGE,
+					 QUIC_SECRET_LEVEL_EARLY);
+	zassert_equal(ret, 0, "PATH_CHALLENGE must be allowed in 0-RTT (%d)", ret);
+
+	ret = quic_validate_frame_type(QUIC_FRAME_TYPE_ACK,
+					 QUIC_SECRET_LEVEL_EARLY);
+	zassert_equal(ret, -EPROTO, "ACK must be forbidden in 0-RTT (%d)", ret);
+
+	ret = quic_validate_frame_type(QUIC_FRAME_TYPE_CRYPTO,
+					 QUIC_SECRET_LEVEL_EARLY);
+	zassert_equal(ret, -EPROTO, "CRYPTO must be forbidden in 0-RTT (%d)", ret);
+
+	ret = quic_validate_frame_type(QUIC_FRAME_TYPE_NEW_TOKEN,
+					 QUIC_SECRET_LEVEL_EARLY);
+	zassert_equal(ret, -EPROTO, "NEW_TOKEN must be forbidden in 0-RTT (%d)", ret);
+
+	ret = quic_validate_frame_type(QUIC_FRAME_TYPE_PATH_RESPONSE,
+					 QUIC_SECRET_LEVEL_EARLY);
+	zassert_equal(ret, -EPROTO, "PATH_RESPONSE must be forbidden in 0-RTT (%d)", ret);
+}
+
+ZTEST(net_socket_quic, test_082_client_early_data_arming_uses_session_state)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	enum quic_secret_level expected_level;
+
+	ep->is_server = false;
+	ep->crypto.tls.is_initialized = true;
+	ep->crypto.tls.session_state_valid = true;
+	ep->crypto.tls.early_data_offered = true;
+	ep->crypto.tls.session_state.max_early_data_size = 4096U;
+	ep->crypto.early.initialized = true;
+
+	expected_level = IS_ENABLED(CONFIG_QUIC_0RTT) ?
+		QUIC_SECRET_LEVEL_EARLY : QUIC_SECRET_LEVEL_APPLICATION;
+
+	zassert_equal(quic_early_data_is_armed(ep), IS_ENABLED(CONFIG_QUIC_0RTT),
+		      "Imported session state should only arm 0-RTT when enabled");
+	zassert_equal(quic_stream_send_level(ep), expected_level,
+		      "Unexpected send level when early data is configured");
+
+	ep->crypto.tls.session_state_valid = false;
+	zassert_false(quic_early_data_is_armed(ep),
+		      "Missing resumable session state must disable 0-RTT");
+	zassert_equal(quic_stream_send_level(ep), QUIC_SECRET_LEVEL_APPLICATION,
+		      "Missing resumable state must fall back to application keys");
+}
+
+ZTEST(net_socket_quic, test_083_client_early_data_decision_tracks_encrypted_extensions)
+{
+	static const uint8_t accept_ee[] = {
+		0x00, 0x04,
+		0x00, TLS_EXT_EARLY_DATA, 0x00, 0x00,
+	};
+	static const uint8_t reject_ee[] = { 0x00, 0x00 };
+	struct quic_tls_context tls = { 0 };
+	int ret;
+
+	tls.early_data_offered = true;
+
+	ret = parse_encrypted_extensions(&tls, accept_ee, sizeof(accept_ee));
+	if (IS_ENABLED(CONFIG_QUIC_0RTT)) {
+		zassert_ok(ret, "EncryptedExtensions with early_data should parse (%d)", ret);
+		zassert_true(tls.early_data_accepted,
+			     "early_data extension should mark 0-RTT as accepted");
+		zassert_false(tls.early_data_rejected,
+			      "Accepted early data must not leave rejection state set");
+	} else {
+		zassert_equal(ret, -EINVAL,
+			      "EncryptedExtensions must reject early_data when disabled");
+	}
+
+	tls.early_data_accepted = false;
+	tls.early_data_rejected = false;
+
+	ret = parse_encrypted_extensions(&tls, reject_ee, sizeof(reject_ee));
+	zassert_ok(ret, "EncryptedExtensions without early_data should parse (%d)", ret);
+	zassert_false(tls.early_data_accepted,
+		      "Missing early_data extension must reject 0-RTT");
+	zassert_true(tls.early_data_rejected,
+		     "Rejected 0-RTT must be recorded for replay fallback");
+}
+
+/* Ticket lifetime used when seeding the server ticket cache in the unit tests
+ * below (matches the production QUIC_SESSION_TICKET_LIFETIME_SEC, kept local as
+ * that define is internal to quic_tls.c).
+ */
+#define QUIC_SESSION_TICKET_LIFETIME_SEC_TEST 86400U
+
+/* A server session ticket must be single-use: once consumed (after the binder
+ * is verified) a replayed ClientHello carrying the same ticket can no longer
+ * resume the connection or replay its 0-RTT data (RFC 8446 8.1).
+ */
+ZTEST(net_socket_quic, test_086_server_ticket_single_use)
+{
+	static const uint8_t ticket[32] = {
+		0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7,
+		0xa8, 0xa9, 0xaa, 0xab, 0xac, 0xad, 0xae, 0xaf,
+		0xb0, 0xb1, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7,
+		0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf,
+	};
+	static const uint8_t psk[32] = {
+		0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+		0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10,
+		0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18,
+		0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20,
+	};
+	int ret;
+
+	ret = tls_server_ticket_cache_store(ticket, sizeof(ticket), psk, sizeof(psk),
+					    0x1301, QUIC_SESSION_TICKET_LIFETIME_SEC_TEST,
+					    0x12345678U, 4096U, "h3");
+	zassert_ok(ret, "Failed to store server session ticket (%d)", ret);
+
+	zassert_true(tls_server_ticket_cache_lookup(ticket, sizeof(ticket), NULL),
+		     "Stored ticket must be found before use");
+
+	tls_server_ticket_cache_consume(ticket, sizeof(ticket));
+
+	zassert_false(tls_server_ticket_cache_lookup(ticket, sizeof(ticket), NULL),
+		      "Consumed ticket must not be reusable (0-RTT replay protection)");
+}
+
+/* 0-RTT is only accepted when the age the client reports for the ticket is
+ * close to the age the server expects (RFC 8446 8.2).
+ */
+ZTEST(net_socket_quic, test_087_server_ticket_age_freshness)
+{
+	const uint64_t issued_at_ms = 1000U;
+	const uint32_t age_add = 0x40000000U;
+	const uint64_t now_ms = issued_at_ms + 2000U; /* 2s after issue */
+
+	zassert_true(tls_ticket_age_acceptable(issued_at_ms, age_add,
+					       2000U + age_add, now_ms),
+		     "Ticket age matching the expected age must be accepted");
+
+	zassert_false(tls_ticket_age_acceptable(issued_at_ms, age_add,
+						120000U + age_add, now_ms),
+		      "Ticket age far outside the freshness window must be rejected");
+}
+
+ZTEST(net_socket_quic, test_084_rejected_early_data_clears_inflight_tracking)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	struct quic_sent_pkt_info *info;
+	/* 0-RTT shares the application-data packet number space. */
+	int pn_space = 2;
+	int ret;
+
+	quic_recovery_init(ep);
+	info = &ep->recovery.sent_pkts[pn_space][0];
+	info->level = QUIC_SECRET_LEVEL_EARLY;
+	info->in_flight = true;
+	info->sent_bytes = 123U;
+	ep->recovery.bytes_in_flight = 123U;
+
+	ret = quic_mark_rejected_early_data(ep);
+	zassert_ok(ret, "Rejected 0-RTT cleanup should succeed (%d)", ret);
+	if (IS_ENABLED(CONFIG_QUIC_0RTT)) {
+		zassert_false(info->in_flight,
+			      "Rejected early packets must stop counting as in-flight");
+		zassert_equal(ep->recovery.bytes_in_flight, 0U,
+			      "Rejected early packets must be removed from bytes-in-flight");
+	} else {
+		zassert_true(info->in_flight,
+			     "Disabled 0-RTT must leave early-packet state untouched");
+		zassert_equal(ep->recovery.bytes_in_flight, 123U,
+			      "Disabled 0-RTT must not alter bytes-in-flight accounting");
+	}
+}
+
+ZTEST(net_socket_quic, test_085_rejected_early_data_disarms_send_path)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+
+	ep->is_server = false;
+	ep->crypto.tls.is_initialized = true;
+	ep->crypto.tls.session_state_valid = true;
+	ep->crypto.tls.early_data_offered = true;
+	ep->crypto.tls.early_data_rejected = true;
+	ep->crypto.tls.session_state.max_early_data_size = 4096U;
+	ep->crypto.early.initialized = true;
+
+	zassert_false(quic_early_data_is_armed(ep),
+		      "Rejected early data must disarm the 0-RTT send path");
+	zassert_equal(quic_stream_send_level(ep), QUIC_SECRET_LEVEL_APPLICATION,
+		      "Rejected early data must fall back to application keys");
+}
+
+/* RFC 9001 4.6.1: a QUIC NewSessionTicket early_data extension MUST carry the
+ * fixed 0xffffffff sentinel; the client MUST reject any other value as a
+ * PROTOCOL_VIOLATION instead of interpreting it as a byte limit.
+ */
+ZTEST(net_socket_quic, test_089_new_session_ticket_early_data_must_be_sentinel)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	struct quic_tls_context *tls = &ep->crypto.tls;
+	uint8_t ticket_msg[] = {
+		0x00, 0x00, 0x00, 0x00,   /* ticket_lifetime */
+		0x00, 0x00, 0x00, 0x00,   /* ticket_age_add */
+		0x00,                     /* ticket_nonce_len = 0 */
+		0x00, 0x01,               /* ticket_len = 1 */
+		0xaa,                     /* ticket identity */
+		0x00, 0x08,               /* extensions_len = 8 */
+		0x00, TLS_EXT_EARLY_DATA, /* early_data extension */
+		0x00, 0x04,               /* ext_len = 4 */
+		0x00, 0x00, 0x10, 0x00,   /* max_early_data_size = 4096 (not the sentinel) */
+	};
+	int ret;
+
+	ep->is_server = false;
+	tls->ep = ep;
+	/* Short-circuit the resumption-master-secret derivation so the parser
+	 * reaches the early_data extension without a full key schedule.
+	 */
+	tls->ks.hash_alg = PSA_ALG_SHA_256;
+	tls->ks.hash_len = 32U;
+	tls->resumption_master_secret_len = 32U;
+
+	ret = parse_new_session_ticket(tls, ticket_msg, sizeof(ticket_msg));
+	zassert_equal(ret, -EPROTO,
+		      "Non-sentinel early_data size must be rejected (%d)", ret);
+
+	/* The RFC-mandated 0xffffffff sentinel must instead be accepted. */
+	ticket_msg[18] = 0xFF;
+	ticket_msg[19] = 0xFF;
+	ticket_msg[20] = 0xFF;
+	ticket_msg[21] = 0xFF;
+
+	ret = parse_new_session_ticket(tls, ticket_msg, sizeof(ticket_msg));
+	zassert_ok(ret, "Sentinel early_data size must be accepted (%d)", ret);
+}
+
 ZTEST(net_socket_quic, test_090_recovery_shutdown_stops_tracking)
 {
 	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
 
-	quic_recovery_init(ep);
 	quic_recovery_begin_shutdown(ep);
-	quic_recovery_on_packet_sent(ep, QUIC_SECRET_LEVEL_APPLICATION, 1, 123, true);
+	quic_recovery_on_packet_sent(ep, QUIC_SECRET_LEVEL_APPLICATION, 1, 123, true,
+				      false, 0);
 
 	zassert_true(ep->recovery.closing, "Recovery must stay in shutdown state");
 	zassert_equal(ep->recovery.bytes_in_flight, 0,
 		      "Shutdown recovery must not track new in-flight bytes");
+}
+
+static void init_test_dplpmtud_endpoint(struct quic_endpoint *ep)
+{
+	int ret;
+
+	reset_test_ep(ep);
+	ep->handshake.completed = true;
+	ep->peer_params.max_udp_payload_size = UINT16_MAX;
+	memcpy(&ep->remote_addr, &local_addr_ipv4, sizeof(local_addr_ipv4));
+	ep->max_tx_payload_size = QUIC_DPLPMTUD_BASE_PLPMTU;
+
+	ret = net_pmtu_update_mtu(net_sad(&ep->remote_addr), 1500U);
+	zassert_true(ret >= 0, "Failed to seed PMTU for test path (%d)", ret);
+
+	ret = net_dplpmtud_init_path(&ep->dplpmtud.path, net_sad(&ep->remote_addr), 1452U);
+	zassert_ok(ret, "Failed to init test DPLPMTUD path (%d)", ret);
+
+	quic_dplpmtud_refresh_state(ep);
+}
+
+static void note_test_probe_sent(struct quic_endpoint *ep, uint16_t probe_size)
+{
+	int ret;
+
+	ret = net_dplpmtud_on_path_probe_sent(&ep->dplpmtud.path, probe_size);
+	zassert_ok(ret, "Failed to report probe send (%d)", ret);
+}
+
+ZTEST(net_socket_quic, test_095_dplpmtud_keeps_peer_cap_separate)
+{
+	struct quic_endpoint *ep = &test_ep_a;
+
+	init_test_dplpmtud_endpoint(ep);
+	ep->peer_params.max_udp_payload_size = 1400U;
+
+	quic_dplpmtud_refresh_state(ep);
+
+	zassert_equal(ep->peer_params.max_udp_payload_size, 1400U,
+		      "Peer max UDP payload size must be stored separately");
+	zassert_equal(ep->max_tx_payload_size, QUIC_DPLPMTUD_BASE_PLPMTU,
+		      "TX payload size must stay at the validated base size");
+	zassert_true(net_dplpmtud_get_path_probe_size(&ep->dplpmtud.path) > 0,
+		     "A larger payload should schedule probing");
+}
+
+ZTEST(net_socket_quic, test_096_dplpmtud_probe_ack_raises_payload_limit)
+{
+	struct quic_endpoint *ep = &test_ep_a;
+	uint16_t probe_size = 1326U;
+
+	init_test_dplpmtud_endpoint(ep);
+	note_test_probe_sent(ep, probe_size);
+
+	quic_dplpmtud_on_probe_acked(ep, probe_size);
+
+	zassert_equal(net_dplpmtud_get_path_mtu(&ep->dplpmtud.path), probe_size,
+		      "ACKed probe must raise the validated payload size");
+	zassert_equal(ep->max_tx_payload_size, probe_size,
+		      "TX payload size must follow the validated probe size");
+	zassert_true(net_dplpmtud_get_path_probe_size(&ep->dplpmtud.path) > 0,
+		     "A larger ceiling should keep probing enabled");
+}
+
+ZTEST(net_socket_quic, test_097_dplpmtud_probe_loss_retries_then_clamps)
+{
+	struct quic_endpoint *ep = &test_ep_a;
+	uint16_t probe_size = 1400U;
+
+	init_test_dplpmtud_endpoint(ep);
+	note_test_probe_sent(ep, probe_size);
+
+	quic_dplpmtud_on_probe_lost(ep, probe_size);
+
+	zassert_false(net_dplpmtud_path_probe_in_flight(&ep->dplpmtud.path),
+		      "Lost probe must leave the in-flight state");
+	zassert_true(net_dplpmtud_get_path_probe_size(&ep->dplpmtud.path) > 0,
+		     "Lost probe below retry limit must be retried");
+	zassert_equal(net_dplpmtud_get_path_probe_size(&ep->dplpmtud.path), probe_size,
+		      "Retry must keep the same probe size");
+
+	note_test_probe_sent(ep, probe_size);
+	quic_dplpmtud_on_probe_lost(ep, probe_size);
+	note_test_probe_sent(ep, probe_size);
+	quic_dplpmtud_on_probe_lost(ep, probe_size);
+
+	zassert_true(net_dplpmtud_get_path_probe_size(&ep->dplpmtud.path) < probe_size,
+		     "Exhausted probe retries must clamp the next probe size");
+	zassert_true(net_dplpmtud_get_path_probe_size(&ep->dplpmtud.path) > 0,
+		     "A smaller candidate should still be probed");
+}
+
+static void init_test_tx_ack_stream(struct quic_stream *stream,
+				    struct quic_endpoint *ep)
+{
+	memset(stream, 0, sizeof(*stream));
+
+	stream->id = 4;
+	stream->ep = ep;
+	stream->bytes_acked = 0;
+	stream->bytes_sent = 1000;
+	stream->tx_buf.base_offset = 0;
+	stream->tx_buf.len = 1000;
+	stream->acked_ooo_count = 0;
+	k_mutex_init(&stream->tx_lock);
+	k_poll_signal_init(&stream->send.signal);
+}
+
+#define TX_STRESS_APPEND_CHUNK 64U
+#define TX_STRESS_ITERATIONS 1000
+#define TX_STRESS_THREAD_STACK 2048
+
+static uint8_t tx_stress_pattern_byte(uint64_t offset)
+{
+	return (uint8_t)((offset * 131U + 7U) & 0xffU);
+}
+
+static void tx_stress_fill_range(struct quic_stream *stream, uint64_t offset, size_t len)
+{
+	struct quic_stream_tx_buffer *tx = &stream->tx_buf;
+	size_t buf_off = (size_t)(offset - tx->base_offset);
+
+	for (size_t i = 0; i < len; i++) {
+		tx->data[buf_off + i] = tx_stress_pattern_byte(offset + i);
+	}
+}
+
+static bool tx_stress_verify_buffer(struct quic_stream *stream)
+{
+	struct quic_stream_tx_buffer *tx;
+	bool ok = true;
+
+	k_mutex_lock(&stream->tx_lock, K_FOREVER);
+	tx = &stream->tx_buf;
+
+	if (tx->base_offset + tx->len > stream->bytes_sent) {
+		ok = false;
+		goto unlock;
+	}
+
+	if (stream->bytes_acked > stream->bytes_sent) {
+		ok = false;
+		goto unlock;
+	}
+
+	for (size_t i = 0; i < tx->len; i++) {
+		uint64_t offset = tx->base_offset + i;
+
+		if (tx->data[i] != tx_stress_pattern_byte(offset)) {
+			ok = false;
+			goto unlock;
+		}
+	}
+
+unlock:
+	k_mutex_unlock(&stream->tx_lock);
+
+	return ok;
+}
+
+static void tx_stress_ack_range(struct quic_stream *stream, uint32_t seed)
+{
+	uint64_t limit = stream->bytes_sent;
+	uint64_t start;
+	uint64_t end;
+
+	if (limit == 0U) {
+		return;
+	}
+
+	start = ((uint64_t)seed * 17U) % limit;
+	end = MIN(start + 1U + (((uint64_t)seed * 31U) % 200U), limit);
+
+	if (end > start) {
+		quic_stream_advance_tx_acked_for_stream(stream, start, end);
+	}
+}
+
+static atomic_t tx_stress_failed;
+
+static void tx_stress_ack_thread(void *p1, void *p2, void *p3)
+{
+	struct quic_stream *stream = p1;
+	uint32_t seed = (uint32_t)(uintptr_t)p2;
+
+	ARG_UNUSED(p3);
+
+	for (int n = 0; n < TX_STRESS_ITERATIONS; n++) {
+		if (atomic_get(&tx_stress_failed) != 0) {
+			break;
+		}
+
+		tx_stress_ack_range(stream, seed + (uint32_t)n);
+
+		if ((n % 50) == 0 && !tx_stress_verify_buffer(stream)) {
+			atomic_set(&tx_stress_failed, 1);
+			break;
+		}
+
+		k_yield();
+	}
+}
+
+static void tx_stress_append_thread(void *p1, void *p2, void *p3)
+{
+	struct quic_stream *stream = p1;
+
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	for (int n = 0; n < TX_STRESS_ITERATIONS; n++) {
+		struct quic_stream_tx_buffer *tx;
+
+		if (atomic_get(&tx_stress_failed) != 0) {
+			break;
+		}
+
+		k_mutex_lock(&stream->tx_lock, K_FOREVER);
+		tx = &stream->tx_buf;
+
+		if (tx->base_offset + tx->len + TX_STRESS_APPEND_CHUNK <= stream->bytes_sent &&
+		    tx->len + TX_STRESS_APPEND_CHUNK <= sizeof(tx->data)) {
+			uint64_t tail = tx->base_offset + tx->len;
+
+			for (size_t i = 0; i < TX_STRESS_APPEND_CHUNK; i++) {
+				tx->data[tx->len + i] = tx_stress_pattern_byte(tail + i);
+			}
+			tx->len += TX_STRESS_APPEND_CHUNK;
+		}
+
+		k_mutex_unlock(&stream->tx_lock);
+
+		if ((n % 50) == 0 && !tx_stress_verify_buffer(stream)) {
+			atomic_set(&tx_stress_failed, 1);
+			break;
+		}
+
+		k_yield();
+	}
+}
+
+static void tx_stress_rollback_thread(void *p1, void *p2, void *p3)
+{
+	struct quic_stream *stream = p1;
+
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	for (int n = 0; n < TX_STRESS_ITERATIONS; n++) {
+		struct quic_stream_tx_buffer *tx;
+		uint64_t this_offset;
+		size_t chunk = 32U;
+
+		if (atomic_get(&tx_stress_failed) != 0) {
+			break;
+		}
+
+		k_mutex_lock(&stream->tx_lock, K_FOREVER);
+		tx = &stream->tx_buf;
+		this_offset = stream->bytes_sent;
+
+		if (tx->base_offset + tx->len + chunk <= stream->remote_max_data &&
+		    tx->len + chunk <= sizeof(tx->data)) {
+			for (size_t i = 0; i < chunk; i++) {
+				tx->data[tx->len + i] =
+					tx_stress_pattern_byte(this_offset + i);
+			}
+			tx->len += chunk;
+		} else {
+			this_offset = UINT64_MAX;
+		}
+
+		k_mutex_unlock(&stream->tx_lock);
+
+		if (this_offset != UINT64_MAX) {
+			k_mutex_lock(&stream->tx_lock, K_FOREVER);
+			tx = &stream->tx_buf;
+
+			if (stream->bytes_sent == this_offset) {
+				size_t buf_off = (size_t)(this_offset - tx->base_offset);
+
+				if (buf_off < tx->len && buf_off + chunk <= tx->len) {
+					if (buf_off + chunk < tx->len) {
+						memmove(&tx->data[buf_off],
+							&tx->data[buf_off + chunk],
+							tx->len - buf_off - chunk);
+					}
+					tx->len -= chunk;
+				}
+			}
+
+			k_mutex_unlock(&stream->tx_lock);
+		}
+
+		if ((n % 50) == 0 && !tx_stress_verify_buffer(stream)) {
+			atomic_set(&tx_stress_failed, 1);
+			break;
+		}
+
+		k_yield();
+	}
+}
+
+static void init_test_tx_stress_stream(struct quic_stream *stream,
+				       struct quic_endpoint *ep,
+				       size_t initial_len,
+				       uint64_t bytes_sent)
+{
+	init_test_tx_ack_stream(stream, ep);
+
+	stream->bytes_sent = bytes_sent;
+	stream->remote_max_data = bytes_sent;
+	stream->tx_buf.len = initial_len;
+
+	k_mutex_lock(&stream->tx_lock, K_FOREVER);
+	tx_stress_fill_range(stream, stream->tx_buf.base_offset, initial_len);
+	k_mutex_unlock(&stream->tx_lock);
+}
+
+ZTEST(net_socket_quic, test_098_tx_ack_ooo_coalesce_and_advance)
+{
+	static struct quic_stream stream;
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+
+	init_test_tx_ack_stream(&stream, ep);
+
+	quic_stream_advance_tx_acked_for_stream(&stream, 100, 200);
+	zassert_equal(stream.acked_ooo_count, 1U, NULL);
+	zassert_equal(stream.bytes_acked, 0U, NULL);
+
+	quic_stream_advance_tx_acked_for_stream(&stream, 200, 300);
+	zassert_equal(stream.acked_ooo_count, 1U,
+		      "Adjacent OOO ACK ranges must coalesce");
+	zassert_equal(stream.acked_ooo[0].offset, 100U, NULL);
+	zassert_equal(stream.acked_ooo[0].len, 200U, NULL);
+
+	quic_stream_advance_tx_acked_for_stream(&stream, 0, 100);
+	zassert_equal(stream.bytes_acked, 300U, NULL);
+	zassert_equal(stream.acked_ooo_count, 0U, NULL);
+	zassert_equal(stream.tx_buf.len, 700U, "ACKed TX data must be released");
+	zassert_equal(stream.tx_buf.base_offset, 300U, NULL);
+}
+
+ZTEST(net_socket_quic, test_099_tx_ack_ooo_queue_full_still_advances)
+{
+	static struct quic_stream stream;
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	const uint64_t slot_size = 100U;
+	const int slot_count = CONFIG_QUIC_STREAM_OOO_SLOTS;
+
+	init_test_tx_ack_stream(&stream, ep);
+	stream.bytes_sent = (slot_count + 2U) * slot_size;
+	stream.tx_buf.len = stream.bytes_sent;
+
+	for (int i = 0; i < slot_count; i++) {
+		uint64_t start = ((i * 2U) + 1U) * slot_size;
+
+		quic_stream_advance_tx_acked_for_stream(&stream, start, start + slot_size);
+	}
+
+	zassert_equal(stream.acked_ooo_count, (uint8_t)slot_count,
+		      "Expected queue to be full of disjoint OOO ACK ranges");
+
+	quic_stream_advance_tx_acked_for_stream(&stream,
+						((slot_count * 2U) + 1U) * slot_size,
+						((slot_count * 2U) + 2U) * slot_size);
+	zassert_equal(stream.acked_ooo_count, (uint8_t)slot_count,
+		      "Queue-full OOO ACK must not abort processing");
+
+	quic_stream_advance_tx_acked_for_stream(&stream, 0, slot_size);
+	zassert_equal(stream.bytes_acked, slot_size * 2U,
+		      "In-order ACK must still advance contiguous frontier");
+	zassert_equal(stream.acked_ooo_count, (uint8_t)(slot_count - 1),
+		      "Bridged OOO ACK range must be consumed");
+}
+
+ZTEST(net_socket_quic, test_101_tx_lock_concurrent_advance_and_append)
+{
+	static struct quic_stream stream;
+	static struct k_thread ack_thread_data;
+	static struct k_thread append_thread_data;
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	const uint64_t bytes_sent = CONFIG_QUIC_STREAM_TX_BUFFER_SIZE;
+	k_tid_t ack_tid;
+	k_tid_t append_tid;
+	int ret;
+
+	static K_THREAD_STACK_DEFINE(ack_thread_stack, TX_STRESS_THREAD_STACK);
+	static K_THREAD_STACK_DEFINE(append_thread_stack, TX_STRESS_THREAD_STACK);
+
+	init_test_tx_stress_stream(&stream, ep, bytes_sent / 2U, bytes_sent);
+	atomic_set(&tx_stress_failed, 0);
+
+	ack_tid = k_thread_create(&ack_thread_data, ack_thread_stack,
+				  K_THREAD_STACK_SIZEOF(ack_thread_stack),
+				  tx_stress_ack_thread, &stream, (void *)1, NULL,
+				  K_PRIO_PREEMPT(5), 0, K_NO_WAIT);
+	append_tid = k_thread_create(&append_thread_data, append_thread_stack,
+				     K_THREAD_STACK_SIZEOF(append_thread_stack),
+				     tx_stress_append_thread, &stream, NULL, NULL,
+				     K_PRIO_PREEMPT(5), 0, K_NO_WAIT);
+
+	k_thread_start(ack_tid);
+	k_thread_start(append_tid);
+
+	ret = k_thread_join(ack_tid, K_MSEC(5000));
+	zassert_equal(ret, 0, "ACK stress thread did not finish (%d)", ret);
+	ret = k_thread_join(append_tid, K_MSEC(5000));
+	zassert_equal(ret, 0, "Append stress thread did not finish (%d)", ret);
+
+	zassert_equal(atomic_get(&tx_stress_failed), 0,
+		      "TX buffer pattern corrupted during concurrent ACK/append");
+	zassert_true(tx_stress_verify_buffer(&stream),
+		     "Final TX buffer state must remain consistent");
+}
+
+ZTEST(net_socket_quic, test_102_tx_lock_send_rollback_under_advance)
+{
+	static struct quic_stream stream;
+	static struct k_thread ack_thread_data;
+	static struct k_thread rollback_thread_data;
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	const uint64_t bytes_sent = CONFIG_QUIC_STREAM_TX_BUFFER_SIZE;
+	k_tid_t ack_tid;
+	k_tid_t rollback_tid;
+	int ret;
+
+	static K_THREAD_STACK_DEFINE(ack_thread_stack, TX_STRESS_THREAD_STACK);
+	static K_THREAD_STACK_DEFINE(rollback_thread_stack, TX_STRESS_THREAD_STACK);
+
+	init_test_tx_stress_stream(&stream, ep, bytes_sent / 4U, bytes_sent);
+	stream.bytes_sent = bytes_sent / 4U;
+	atomic_set(&tx_stress_failed, 0);
+
+	ack_tid = k_thread_create(&ack_thread_data, ack_thread_stack,
+				  K_THREAD_STACK_SIZEOF(ack_thread_stack),
+				  tx_stress_ack_thread, &stream, (void *)17, NULL,
+				  K_PRIO_PREEMPT(5), 0, K_NO_WAIT);
+	rollback_tid = k_thread_create(&rollback_thread_data, rollback_thread_stack,
+				       K_THREAD_STACK_SIZEOF(rollback_thread_stack),
+				       tx_stress_rollback_thread, &stream, NULL, NULL,
+				       K_PRIO_PREEMPT(5), 0, K_NO_WAIT);
+
+	k_thread_start(ack_tid);
+	k_thread_start(rollback_tid);
+
+	ret = k_thread_join(ack_tid, K_MSEC(5000));
+	zassert_equal(ret, 0, "ACK stress thread did not finish (%d)", ret);
+	ret = k_thread_join(rollback_tid, K_MSEC(5000));
+	zassert_equal(ret, 0, "Rollback stress thread did not finish (%d)", ret);
+
+	zassert_equal(atomic_get(&tx_stress_failed), 0,
+		      "TX buffer pattern corrupted during rollback stress");
+	zassert_true(tx_stress_verify_buffer(&stream),
+		     "Final TX buffer state must remain consistent after rollback stress");
 }
 
 static void init_test_crypto_endpoint(struct quic_endpoint *ep,
@@ -1484,6 +2318,40 @@ ZTEST(net_socket_quic, test_210_rfc9001_hp_mask)
 	psa_destroy_key(hp_key_id);
 }
 
+ZTEST(net_socket_quic, test_215_chacha20_header_protection_is_refused)
+{
+	psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+	psa_key_id_t hp_key_id;
+	psa_status_t status;
+	uint8_t mask[5] = { 0xa5, 0xa5, 0xa5, 0xa5, 0xa5 };
+	uint8_t untouched[5] = { 0xa5, 0xa5, 0xa5, 0xa5, 0xa5 };
+	const uint8_t sample[] = {
+		0xd1, 0xb1, 0xc9, 0x8d, 0xd7, 0x68, 0x9f, 0xb8,
+		0xec, 0x11, 0xd2, 0x42, 0xb1, 0x23, 0xdc, 0x9b
+	};
+	int ret;
+
+	/* An AES key is fine here; the ChaCha20 branch must bail out before it
+	 * ever reaches the key.
+	 */
+	psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_ENCRYPT);
+	psa_set_key_algorithm(&attributes, PSA_ALG_ECB_NO_PADDING);
+	psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+	psa_set_key_bits(&attributes, 128);
+
+	status = psa_import_key(&attributes, rfc9001_client_hp,
+				sizeof(rfc9001_client_hp), &hp_key_id);
+	zassert_equal(status, PSA_SUCCESS, "Failed to import HP key");
+
+	ret = quic_hp_mask(hp_key_id, QUIC_CIPHER_CHACHA20_POLY1305, sample, mask);
+	zassert_equal(ret, -ENOTSUP,
+		      "ChaCha20 header protection must be refused, got %d", ret);
+	zassert_mem_equal(mask, untouched, sizeof(mask),
+			  "Refused header protection must not write a mask");
+
+	psa_destroy_key(hp_key_id);
+}
+
 /* Test 220: RFC 9001 A.2 - Header decryption */
 ZTEST(net_socket_quic, test_220_rfc9001_header_decryption)
 {
@@ -1910,6 +2778,7 @@ struct config {
 	int sock;             /* Server listening socket */
 	int connected_sock;   /* Server accepted connection socket */
 	int stream_recv_sock; /* Server accepted stream socket for receiving data */
+	int accept_delay_ms;  /* Delay before accepting a queued connection */
 	struct k_sem sem;
 	int error;
 	int counter;
@@ -1948,6 +2817,41 @@ static int wait_for_pollin(struct config *data, struct zsock_pollfd *pfd)
 	return -ECANCELED;
 }
 
+static int quic_test_send_all(int sock, const uint8_t *buf, size_t len)
+{
+	size_t sent = 0;
+
+	while (sent < len) {
+		ssize_t ret = zsock_send(sock, buf + sent, len - sent, 0);
+
+		if (ret > 0) {
+			sent += ret;
+			continue;
+		}
+
+		if (ret == 0) {
+			return -EIO;
+		}
+
+		if (errno == EAGAIN || errno == EWOULDBLOCK) {
+			struct zsock_pollfd out = {
+				.fd = sock,
+				.events = ZSOCK_POLLOUT,
+			};
+
+			if (zsock_poll(&out, 1, POLL_TIMEOUT_MS) < 0) {
+				return -errno;
+			}
+
+			continue;
+		}
+
+		return -errno;
+	}
+
+	return 0;
+}
+
 static void server_thread(void *p1, void *p2, void *p3)
 {
 	ARG_UNUSED(p2);
@@ -1979,6 +2883,10 @@ static void server_thread(void *p1, void *p2, void *p3)
 		data->error = ret;
 		LOG_DBG("Poll error while waiting for client connection");
 		return;
+	}
+
+	if (data->accept_delay_ms > 0) {
+		k_msleep(data->accept_delay_ms);
 	}
 
 	connected_sock = zsock_accept(server_sock,
@@ -2025,6 +2933,8 @@ static void server_thread(void *p1, void *p2, void *p3)
 	pfd.revents = 0;
 
 	while (true) {
+		bool send_failed = false;
+
 		ret = wait_for_pollin(data, &pfd);
 		if (ret == -ECANCELED) {
 			break;
@@ -2048,20 +2958,52 @@ static void server_thread(void *p1, void *p2, void *p3)
 			break;
 		}
 
-		ret = zsock_send(stream, buf, len, 0);
+		ret = quic_test_send_all(stream, buf, len);
 		if (ret < 0) {
-			data->error = -errno;
+			data->error = ret;
 			LOG_DBG("Stream send failed (%d)", data->error);
+			send_failed = true;
 			break;
 		}
-	}
 
+		if (send_failed) {
+			break;
+		}
+
+		/* socket poll is edge-triggered; drain any data already queued so
+		 * a short read does not leave tail bytes waiting without a new edge.
+		 */
+		while (true) {
+			len = zsock_recv(stream, buf, sizeof(buf), ZSOCK_MSG_DONTWAIT);
+			if (len == 0) {
+				return;
+			}
+
+			if (len < 0) {
+				if (errno != EAGAIN && errno != EWOULDBLOCK) {
+					data->error = -errno;
+					LOG_DBG("Stream recv failed (%d)", data->error);
+					return;
+				}
+
+				break;
+			}
+
+			ret = quic_test_send_all(stream, buf, len);
+			if (ret < 0) {
+				data->error = ret;
+				LOG_DBG("Stream send failed (%d)", data->error);
+				return;
+			}
+		}
+	}
 }
 
 static void quic_server_and_client_with_stats(const char *server, const char *client,
 					      char *tx_buf, size_t tx_buf_len,
 					      char *rx_buf, size_t rx_buf_len,
 					      size_t batch_size,
+					      int accept_delay_ms,
 					      struct net_stats_quic *client_stats,
 					      struct net_stats_quic *server_stats)
 {
@@ -2126,6 +3068,7 @@ static void quic_server_and_client_with_stats(const char *server, const char *cl
 	data.error = 0;
 	data.connected_sock = -1;
 	data.stream_recv_sock = -1;
+	data.accept_delay_ms = accept_delay_ms;
 	data.test_done = false;
 
 	/* Start listening on the server socket in a separate thread */
@@ -2304,6 +3247,7 @@ static void quic_server_and_client(const char *server, const char *client,
 {
 	quic_server_and_client_with_stats(server, client, tx_buf, tx_buf_len,
 					  rx_buf, rx_buf_len, batch_size,
+					  0,
 					  NULL, NULL);
 }
 
@@ -2351,6 +3295,26 @@ ZTEST(net_socket_quic, test_310_quic_ipv4_server_and_client)
 			       sizeof(tx_buf));
 }
 
+ZTEST(net_socket_quic, test_315_quic_ipv4_stream_before_accept)
+{
+	static uint8_t tx_buf[] = { 0x5a };
+	static uint8_t rx_buf[sizeof(tx_buf)];
+	int ret;
+
+	ret = loopback_set_packet_drop_ratio(0.0);
+	zassert_ok(ret, "Failed to set loopback packet drop ratio (%d)", ret);
+
+	/* Regression: a peer-created stream may arrive before the server
+	 * application accepts the connection socket.
+	 */
+	quic_server_and_client_with_stats(LOCAL_ADDR_IPV4_STR, REMOTE_ADDR_IPV4_STR,
+					  tx_buf, sizeof(tx_buf),
+					  rx_buf, sizeof(rx_buf),
+					  sizeof(tx_buf),
+					  200,
+					  NULL, NULL);
+}
+
 /* IPv4 UDP packet with QUIC Initial header (too short payload)
  * QUIC: Initial, DCID=fb2d975016f72831, SCID=c0e644e9be5f36dc, PKN: 0, CRYPTO, PADDING
  */
@@ -2396,6 +3360,362 @@ static const uint8_t too_short_initial_msg[] =
 "\x9c\x10\x2f\xaa\x76\x3b\xd9\xab\x57\x53\x14\x81\xd4\x55\x1b\xd2"
 "\xc8\x52\xd0\x4e\x5c\x37\xb8\xd8\x89\xfe\xae\x70\xe4\x52\x54\x53"
 "\x5e\x6f\x97\x98\x9f\x0d\xa0\xf0\xf6\x6a\xb0\x68\x78\x11\xa4\xc2";
+
+#define MULTI_CONN_COUNT 2
+#define MULTI_SERVER_ADDR_STR "127.0.0.1:54330"
+#define MULTI_CLIENT_ADDR_FMT "127.0.0.1:%d"
+#define MULTI_CLIENT_BASE_PORT 19930
+
+/* A lost handshake packet is only recovered after one probe timeout, which
+ * is about one second. A handshake over loopback must stay well below that.
+ * This is only checked where the test runs at the speed of the host: on an
+ * emulated target the handshake computations alone can take longer.
+ */
+#define MULTI_HANDSHAKE_MAX_MS 500
+
+struct multi_server {
+	int sock;
+	int conn[MULTI_CONN_COUNT];
+	int stream[MULTI_CONN_COUNT];
+	int conn_count;
+	int error;
+	struct k_sem started;
+	volatile bool done;
+};
+
+static void multi_server_echo(struct multi_server *srv, int stream)
+{
+	static uint8_t buf[SMALL_BUF_SIZE];
+
+	while (true) {
+		ssize_t len = zsock_recv(stream, buf, sizeof(buf), ZSOCK_MSG_DONTWAIT);
+
+		if (len <= 0) {
+			if (len < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+				srv->error = -errno;
+			}
+
+			return;
+		}
+
+		len = quic_test_send_all(stream, buf, len);
+		if (len < 0) {
+			srv->error = len;
+			return;
+		}
+	}
+}
+
+/* Accept connections and one stream on each, and echo what the streams
+ * receive, until told to stop.
+ */
+static void multi_server_thread(void *p1, void *p2, void *p3)
+{
+	struct multi_server *srv = p1;
+	struct zsock_pollfd fds[1 + 2 * MULTI_CONN_COUNT];
+
+	ARG_UNUSED(p2);
+	ARG_UNUSED(p3);
+
+	k_sem_give(&srv->started);
+
+	while (!srv->done && srv->error == 0) {
+		int ret;
+
+		fds[0].fd = srv->sock;
+
+		for (int i = 0; i < MULTI_CONN_COUNT; i++) {
+			/* A connection is only polled until its stream arrives */
+			fds[1 + i].fd = srv->stream[i] < 0 ? srv->conn[i] : -1;
+			fds[1 + MULTI_CONN_COUNT + i].fd = srv->stream[i];
+		}
+
+		for (int i = 0; i < ARRAY_SIZE(fds); i++) {
+			fds[i].events = ZSOCK_POLLIN;
+			fds[i].revents = 0;
+		}
+
+		ret = zsock_poll(fds, ARRAY_SIZE(fds), HELPER_POLL_TIMEOUT_MS);
+		if (ret < 0) {
+			srv->error = -errno;
+			break;
+		}
+
+		if ((fds[0].revents & ZSOCK_POLLIN) != 0 && srv->conn_count < MULTI_CONN_COUNT) {
+			ret = zsock_accept(srv->sock, NULL, NULL);
+			if (ret < 0) {
+				srv->error = -errno;
+				break;
+			}
+
+			srv->conn[srv->conn_count++] = ret;
+		}
+
+		for (int i = 0; i < MULTI_CONN_COUNT; i++) {
+			if ((fds[1 + i].revents & ZSOCK_POLLIN) != 0) {
+				ret = zsock_accept(srv->conn[i], NULL, NULL);
+				if (ret < 0) {
+					srv->error = -errno;
+					break;
+				}
+
+				srv->stream[i] = ret;
+			}
+
+			if (srv->stream[i] >= 0) {
+				multi_server_echo(srv, srv->stream[i]);
+			}
+		}
+	}
+}
+
+static void multi_client_echo(int stream, uint8_t value)
+{
+	struct zsock_pollfd pfd = {
+		.fd = stream,
+		.events = ZSOCK_POLLIN,
+	};
+	uint8_t reply = 0;
+	int ret;
+
+	ret = quic_test_send_all(stream, &value, sizeof(value));
+	zassert_ok(ret, "Failed to send on stream %d (%d)", stream, ret);
+
+	ret = zsock_poll(&pfd, 1, 5 * POLL_TIMEOUT_MS);
+	zassert_true(ret > 0, "No echo on stream %d (%d)", stream, ret);
+
+	ret = zsock_recv(stream, &reply, sizeof(reply), 0);
+	zassert_equal(ret, sizeof(reply), "Failed to recv on stream %d (%d)", stream, -errno);
+	zassert_equal(reply, value, "Wrong echo on stream %d", stream);
+}
+
+static K_THREAD_STACK_DEFINE(multi_server_stack, 2048);
+static struct k_thread multi_server_thread_data;
+static struct multi_server multi_srv;
+static bool multi_server_active;
+static bool multi_server_thread_started;
+static struct net_sockaddr_storage multi_server_addr;
+static int multi_client_sock[MULTI_CONN_COUNT];
+static int multi_client_stream[MULTI_CONN_COUNT];
+
+static const char * const multi_alpn_list[] = {
+	"test-quic",
+	NULL
+};
+
+static void multi_server_start(void)
+{
+	sec_tag_t server_sec_tags[] = {
+		SERVER_CERTIFICATE_TAG,
+	};
+	int ret;
+
+	ret = loopback_set_packet_drop_ratio(0.0);
+	zassert_ok(ret, "Failed to set loopback packet drop ratio (%d)", ret);
+
+	ret = net_ipaddr_parse(MULTI_SERVER_ADDR_STR, strlen(MULTI_SERVER_ADDR_STR),
+			       (struct net_sockaddr *)&multi_server_addr);
+	zassert_true(ret, "Failed to parse server IP address");
+
+	memset(&multi_srv, 0, sizeof(multi_srv));
+	k_sem_init(&multi_srv.started, 0, 1);
+
+	multi_srv.sock = -1;
+
+	for (int i = 0; i < MULTI_CONN_COUNT; i++) {
+		multi_srv.conn[i] = -1;
+		multi_srv.stream[i] = -1;
+		multi_client_sock[i] = -1;
+		multi_client_stream[i] = -1;
+	}
+
+	/* From here on the after hook cleans up whatever a failing test
+	 * leaves behind.
+	 */
+	multi_server_active = true;
+
+	prepare_quic_socket(&multi_srv.sock, NULL,
+			    (const struct net_sockaddr *)&multi_server_addr);
+	setup_quic_certs(multi_srv.sock, server_sec_tags, ARRAY_SIZE(server_sec_tags));
+	setup_alpn(multi_srv.sock, multi_alpn_list, ARRAY_SIZE(multi_alpn_list));
+
+	(void)k_thread_create(&multi_server_thread_data, multi_server_stack,
+			      K_THREAD_STACK_SIZEOF(multi_server_stack),
+			      multi_server_thread, &multi_srv, NULL, NULL,
+			      K_PRIO_PREEMPT(1), 0, K_NO_WAIT);
+	multi_server_thread_started = true;
+
+	ret = k_sem_take(&multi_srv.started, K_FOREVER);
+	zassert_ok(ret, "Failed to take semaphore (%d)", ret);
+}
+
+/* Open client connection idx with one stream and check that data flows */
+static void multi_client_connect(int idx)
+{
+	sec_tag_t client_sec_tags[] = {
+		CA_CERTIFICATE_TAG,
+	};
+	struct net_sockaddr_storage client_addr;
+	char client_str[sizeof("127.0.0.1:65535")];
+	int ret;
+
+	snprintk(client_str, sizeof(client_str), MULTI_CLIENT_ADDR_FMT,
+		 MULTI_CLIENT_BASE_PORT + idx);
+	ret = net_ipaddr_parse(client_str, strlen(client_str),
+			       (struct net_sockaddr *)&client_addr);
+	zassert_true(ret, "Failed to parse client IP address %s", client_str);
+
+	prepare_quic_socket(&multi_client_sock[idx],
+			    (const struct net_sockaddr *)&multi_server_addr,
+			    (const struct net_sockaddr *)&client_addr);
+	setup_quic_certs(multi_client_sock[idx], client_sec_tags, ARRAY_SIZE(client_sec_tags));
+	setup_alpn(multi_client_sock[idx], multi_alpn_list, ARRAY_SIZE(multi_alpn_list));
+
+	multi_client_stream[idx] = quic_stream_open(multi_client_sock[idx], QUIC_STREAM_CLIENT,
+						    QUIC_STREAM_BIDIRECTIONAL, 0);
+	zassert_true(multi_client_stream[idx] >= 0,
+		     "Failed to open stream on connection %d (%d)",
+		     idx, multi_client_stream[idx]);
+
+	multi_client_echo(multi_client_stream[idx], 0xa0 + idx);
+}
+
+static void multi_close_fd(int *fd)
+{
+	if (*fd >= 0) {
+		(void)zsock_close(*fd);
+		*fd = -1;
+	}
+}
+
+/* Stop the server thread and close every socket that is still open. This
+ * does not assert, so that it can also run after a test has failed.
+ */
+static void multi_server_cleanup(void)
+{
+	if (!multi_server_active) {
+		return;
+	}
+
+	if (multi_server_thread_started) {
+		multi_srv.done = true;
+		(void)k_thread_join(&multi_server_thread_data, K_MSEC(500));
+		multi_server_thread_started = false;
+	}
+
+	for (int i = 0; i < MULTI_CONN_COUNT; i++) {
+		multi_close_fd(&multi_client_stream[i]);
+		multi_close_fd(&multi_srv.stream[i]);
+		multi_close_fd(&multi_srv.conn[i]);
+		multi_close_fd(&multi_client_sock[i]);
+	}
+
+	multi_close_fd(&multi_srv.sock);
+
+	multi_server_active = false;
+}
+
+static void multi_server_stop(int expected_conn_count)
+{
+	int ret;
+
+	multi_srv.done = true;
+	ret = k_thread_join(&multi_server_thread_data, K_MSEC(500));
+	multi_server_thread_started = false;
+	zassert_ok(ret, "Cannot join thread (%d)", ret);
+	zassert_ok(multi_srv.error, "Server thread reported error (%d)", multi_srv.error);
+	zassert_equal(multi_srv.conn_count, expected_conn_count,
+		      "Server accepted %d connections", multi_srv.conn_count);
+
+	for (int i = 0; i < expected_conn_count; i++) {
+		ret = quic_stream_close(multi_client_stream[i]);
+		multi_client_stream[i] = -1;
+		zassert_ok(ret, "Failed to close client stream %d (%d)", i, ret);
+
+		ret = quic_stream_close(multi_srv.stream[i]);
+		multi_srv.stream[i] = -1;
+		zassert_ok(ret, "Failed to close server stream %d (%d)", i, ret);
+
+		ret = quic_connection_close(multi_srv.conn[i]);
+		multi_srv.conn[i] = -1;
+		zassert_ok(ret, "Failed to close server connection %d (%d)", i, ret);
+
+		ret = quic_connection_close(multi_client_sock[i]);
+		multi_client_sock[i] = -1;
+		zassert_ok(ret, "Failed to close client connection %d (%d)", i, ret);
+	}
+
+	ret = quic_connection_close(multi_srv.sock);
+	multi_srv.sock = -1;
+	zassert_ok(ret, "Failed to close server socket (%d)", ret);
+
+	multi_server_active = false;
+}
+
+ZTEST(net_socket_quic, test_316_quic_ipv4_concurrent_connections)
+{
+	multi_server_start();
+
+	/* Open the connections one after the other and keep them all open,
+	 * so every handshake but the first runs next to a live connection.
+	 */
+	for (int i = 0; i < MULTI_CONN_COUNT; i++) {
+		int64_t start = k_uptime_get();
+		int64_t took;
+
+		multi_client_connect(i);
+
+		took = k_uptime_delta(&start);
+		if (IS_ENABLED(CONFIG_ARCH_POSIX)) {
+			zassert_true(took < MULTI_HANDSHAKE_MAX_MS,
+				     "Connection %d took %lld ms to become usable", i, took);
+		}
+	}
+
+	/* Every connection is still usable after the later ones were set up */
+	for (int i = 0; i < MULTI_CONN_COUNT; i++) {
+		multi_client_echo(multi_client_stream[i], 0xb0 + i);
+	}
+
+	multi_server_stop(MULTI_CONN_COUNT);
+}
+
+/* The longest idle timeout this test is willing to sit through */
+#define IDLE_TEST_MAX_TIMEOUT_MS 2000
+
+ZTEST(net_socket_quic, test_317_quic_ipv4_traffic_keeps_connection_alive)
+{
+	int64_t end;
+
+	if (CONFIG_QUIC_MAX_IDLE_TIMEOUT == 0 ||
+	    CONFIG_QUIC_MAX_IDLE_TIMEOUT > IDLE_TEST_MAX_TIMEOUT_MS) {
+		ztest_test_skip();
+	}
+
+	multi_server_start();
+
+	/* Use more than one connection: the server side endpoints share one
+	 * UDP socket, and each of them must track its own traffic.
+	 */
+	for (int i = 0; i < MULTI_CONN_COUNT; i++) {
+		multi_client_connect(i);
+	}
+
+	/* Keep both directions busy for well over the idle timeout. Neither
+	 * end may consider a connection idle.
+	 */
+	end = k_uptime_get() + 2 * CONFIG_QUIC_MAX_IDLE_TIMEOUT;
+
+	while (k_uptime_get() < end) {
+		k_msleep(CONFIG_QUIC_MAX_IDLE_TIMEOUT / 5);
+
+		for (int i = 0; i < MULTI_CONN_COUNT; i++) {
+			multi_client_echo(multi_client_stream[i], 0xc0 + i);
+		}
+	}
+
+	multi_server_stop(MULTI_CONN_COUNT);
+}
 
 ZTEST(net_socket_quic, test_320_quic_initial_too_short)
 {
@@ -2482,19 +3802,117 @@ ZTEST(net_socket_quic, test_320_quic_initial_too_short)
 	zassert_ok(ret, "Cannot close server socket %d (%d)", server_sock, -errno);
 }
 
+/* Long header packets of a valid version for a connection nobody knows.
+ * Both are far below the 1200 bytes an Initial datagram needs and carry
+ * no address validation token.
+ */
+#define UNKNOWN_CONN_LONG_HEADER(first_byte)				\
+	{								\
+		first_byte,                   /* Long header, type */	\
+		0x00, 0x00, 0x00, 0x01,       /* QUIC version 1 */	\
+		0x08, 0xa1, 0xa2, 0xa3, 0xa4, /* DCID len=8, DCID */	\
+		0xa5, 0xa6, 0xa7, 0xa8,					\
+		0x08, 0xb1, 0xb2, 0xb3, 0xb4, /* SCID len=8, SCID */	\
+		0xb5, 0xb6, 0xb7, 0xb8,					\
+		0x18,                         /* Length = 24 */		\
+		0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,		\
+		0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f,		\
+		0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,		\
+	}
+
+static const uint8_t unknown_conn_handshake_msg[] = UNKNOWN_CONN_LONG_HEADER(0xe0);
+static const uint8_t unknown_conn_0rtt_msg[] = UNKNOWN_CONN_LONG_HEADER(0xd0);
+
+ZTEST(net_socket_quic, test_325_quic_only_initial_starts_a_connection)
+{
+	static const struct {
+		const uint8_t *msg;
+		size_t len;
+		const char *name;
+	} packets[] = {
+		{ unknown_conn_handshake_msg, sizeof(unknown_conn_handshake_msg), "Handshake" },
+		{ unknown_conn_0rtt_msg, sizeof(unknown_conn_0rtt_msg), "0-RTT" },
+	};
+	struct net_sockaddr_storage server_addr;
+	struct net_sockaddr_storage client_addr;
+	struct quic_context *server_ctx;
+	int server_sock;
+	int client_sock;
+	int ret;
+
+	ret = net_ipaddr_parse("127.0.0.1:54360", strlen("127.0.0.1:54360"),
+			       (struct net_sockaddr *)&server_addr);
+	zassert_true(ret, "Failed to parse server IP address");
+
+	ret = net_ipaddr_parse("127.0.0.1:19960", strlen("127.0.0.1:19960"),
+			       (struct net_sockaddr *)&client_addr);
+	zassert_true(ret, "Failed to parse client IP address");
+
+	prepare_quic_socket(&server_sock, NULL, (const struct net_sockaddr *)&server_addr);
+
+	client_sock = zsock_socket(NET_AF_INET, NET_SOCK_DGRAM, NET_IPPROTO_UDP);
+	zassert_true(client_sock >= 0, "Could not create client socket (%d)", -errno);
+
+	ret = zsock_bind(client_sock, (const struct net_sockaddr *)&client_addr,
+			 sizeof(client_addr));
+	zassert_ok(ret, "Could not bind client socket (%d)", -errno);
+
+	server_ctx = quic_get_context(server_sock);
+	zassert_not_null(server_ctx, "Could not get server QUIC context");
+	assert_quic_stats_zero(&server_ctx->stats, "listener");
+
+	ARRAY_FOR_EACH(packets, i) {
+		uint32_t expected = i + 1;
+
+		ret = zsock_sendto(client_sock, packets[i].msg, packets[i].len, 0,
+				   (const struct net_sockaddr *)&server_addr,
+				   sizeof(server_addr));
+		zassert_equal(ret, packets[i].len, "Failed to send the %s packet (%d)",
+			      packets[i].name, -errno);
+
+		/* Let the socket service forward the packet to the QUIC server */
+		for (int j = 0; j < 10 && server_ctx->stats.drop_rx < expected; j++) {
+			k_msleep(10);
+		}
+
+		/* The listener itself turns the packet away. Nothing is set up
+		 * for a connection that did not start with an Initial packet.
+		 */
+		zassert_equal(server_ctx->stats.peer_not_found, expected,
+			      "%s packet for an unknown connection was not turned away (%u)",
+			      packets[i].name, server_ctx->stats.peer_not_found);
+		zassert_equal(server_ctx->stats.drop_rx, expected,
+			      "%s packet for an unknown connection was not dropped (%u)",
+			      packets[i].name, server_ctx->stats.drop_rx);
+	}
+
+	zassert_equal(server_ctx->stats.handshake_init_rx, 0,
+		      "No handshake may be counted as started");
+
+	ret = zsock_close(client_sock);
+	zassert_ok(ret, "Cannot close client socket %d (%d)", client_sock, -errno);
+
+	ret = quic_connection_close(server_sock);
+	zassert_ok(ret, "Cannot close server socket %d (%d)", server_sock, -errno);
+}
+
 ZTEST(net_socket_quic, test_330_quic_initial_dcid_too_short)
 {
 	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
 	struct net_sockaddr_in src_addr = { 0 };
+	/* Initial long header with a deliberately too-short 7-byte DCID. */
 	uint8_t packet[] = {
-		0xc0,
-		0x00, 0x00, 0x00, 0x01,
-		0x07, 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57,
-		0x08, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
-		0x00,
-		0x01,
-		0x00,
+		0xc0,                         /* Long header, Initial packet */
+		0x00, 0x00, 0x00, 0x01,       /* Version 1 */
+		0x07, 0x83, 0x94, 0xc8, 0xf0, /* DCID len=7, DCID bytes */
+		0x3e, 0x51, 0x57,
+		0x08, 0x10, 0x11, 0x12, 0x13, /* SCID len=8, SCID bytes */
+		0x14, 0x15, 0x16, 0x17,
+		0x00,                         /* Token length = 0 */
+		0x01,                         /* Payload length = 1 (PN only) */
+		0x00,                         /* Packet number = 0 */
 	};
+	struct quic_long_header_info info;
 	int ret;
 
 	src_addr.sin_family = NET_AF_INET;
@@ -2503,22 +3921,34 @@ ZTEST(net_socket_quic, test_330_quic_initial_dcid_too_short)
 
 	ep->local_addr.ss_family = NET_AF_INET;
 
+	ret = quic_parse_long_header(&info, packet, sizeof(packet));
+	zassert_ok(ret, "Long header parse failed (%d)", ret);
+
 	ret = process_long_header(ep, (struct net_sockaddr *)&src_addr,
-				  sizeof(src_addr), packet,
-				  1, 0, sizeof(packet), sizeof(packet) - 1, 1200);
+				  sizeof(src_addr), &info, 1200);
 	zassert_equal(ret, -EINVAL, "Expected too-short DCID to be rejected (%d)", ret);
 }
 
 ZTEST(net_socket_quic, test_335_quic_vn_ignores_initial_dcid_check)
 {
 	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	struct quic_long_header_info info;
 	struct net_sockaddr_in src_addr = { 0 };
+	/*
+	 * Initial-shaped long header with Version Negotiation version 0. The
+	 * parser still needs the Initial fields below so version handling runs
+	 * before the too-short DCID check.
+	 */
 	uint8_t packet[] = {
-		0xc0,
-		0x00, 0x00, 0x00, 0x00,
-		0x07, 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57,
-		0x08, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
-		0x00,
+		0xc0,                         /* Long header, Initial packet */
+		0x00, 0x00, 0x00, 0x00,       /* Version Negotiation version */
+		0x07, 0x83, 0x94, 0xc8, 0xf0, /* DCID len=7, DCID bytes */
+		0x3e, 0x51, 0x57,
+		0x08, 0x10, 0x11, 0x12, 0x13, /* SCID len=8, SCID bytes */
+		0x14, 0x15, 0x16, 0x17,
+		0x00,                         /* Token length = 0 */
+		0x01,                         /* Payload length = 1 (PN only) */
+		0x00,                         /* Packet number = 0 */
 	};
 	int ret;
 
@@ -2528,9 +3958,11 @@ ZTEST(net_socket_quic, test_335_quic_vn_ignores_initial_dcid_check)
 
 	ep->local_addr.ss_family = NET_AF_INET;
 
+	ret = quic_parse_long_header(&info, packet, sizeof(packet));
+	zassert_ok(ret, "Long header parse failed (%d)", ret);
+
 	ret = process_long_header(ep, (struct net_sockaddr *)&src_addr,
-				  sizeof(src_addr), packet,
-				  0, 0, sizeof(packet), 0, 1200);
+				  sizeof(src_addr), &info, 1200);
 	zassert_equal(ret, 1,
 		      "Expected Version Negotiation packet to be ignored (%d)", ret);
 }
@@ -2538,13 +3970,22 @@ ZTEST(net_socket_quic, test_335_quic_vn_ignores_initial_dcid_check)
 ZTEST(net_socket_quic, test_336_quic_unsupported_version_before_initial_validation)
 {
 	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	struct quic_long_header_info info;
 	struct net_sockaddr_in src_addr = { 0 };
+	/*
+	 * Initial-shaped long header with an unsupported version. The remaining
+	 * bytes mirror the minimal Initial layout the parser expects.
+	 */
 	uint8_t packet[] = {
-		0xc0,
-		0x00, 0x00, 0x00, 0x02,
-		0x07, 0x83, 0x94, 0xc8, 0xf0, 0x3e, 0x51, 0x57,
-		0x08, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
-		0x00,
+		0xc0,                         /* Long header, Initial packet */
+		0x00, 0x00, 0x00, 0x02,       /* Unsupported QUIC version */
+		0x07, 0x83, 0x94, 0xc8, 0xf0, /* DCID len=7, DCID bytes */
+		0x3e, 0x51, 0x57,
+		0x08, 0x10, 0x11, 0x12, 0x13, /* SCID len=8, SCID bytes */
+		0x14, 0x15, 0x16, 0x17,
+		0x00,                         /* Token length = 0 */
+		0x01,                         /* Payload length = 1 (PN only) */
+		0x00,                         /* Packet number = 0 */
 	};
 	int ret;
 
@@ -2554,12 +3995,69 @@ ZTEST(net_socket_quic, test_336_quic_unsupported_version_before_initial_validati
 
 	ep->local_addr.ss_family = NET_AF_INET;
 
+	ret = quic_parse_long_header(&info, packet, sizeof(packet));
+	zassert_ok(ret, "Long header parse failed (%d)", ret);
+
 	ret = process_long_header(ep, (struct net_sockaddr *)&src_addr,
-				  sizeof(src_addr), packet,
-				  0, 0, sizeof(packet), 0, 1200);
+				  sizeof(src_addr), &info, 1200);
 	zassert_equal(ret, 1,
 		      "Expected unsupported version path before Initial validation (%d)",
 		      ret);
+}
+
+ZTEST(net_socket_quic, test_338_long_header_truncated_at_scid_len)
+{
+	/* DCID consumes the last byte of the datagram, so the SCID length
+	 * byte that follows lies exactly one past the end of the buffer.
+	 */
+	uint8_t packet[] = {
+		0xc0,                         /* Long header, Initial packet */
+		0x00, 0x00, 0x00, 0x01,       /* Version 1 */
+		0x01, 0xaa,                   /* DCID len=1, DCID byte */
+	};
+	struct quic_long_header_info info;
+	int ret;
+
+	ret = quic_parse_long_header(&info, packet, sizeof(packet));
+	zassert_not_equal(ret, 0,
+			  "Header truncated at the SCID length byte must be rejected");
+}
+
+ZTEST(net_socket_quic, test_337_long_header_every_truncation_is_safe)
+{
+	/* A well-formed Initial packet. Parsing any prefix of it must either
+	 * fail, or report a total length that stays inside the buffer it was
+	 * given. Anything else means the parser walked off the end.
+	 */
+	uint8_t packet[] = {
+		0xc0,                         /* Long header, Initial packet */
+		0x00, 0x00, 0x00, 0x01,       /* Version 1 */
+		0x08, 0x83, 0x94, 0xc8, 0xf0, /* DCID len=8, DCID bytes */
+		0x3e, 0x51, 0x57, 0x08,
+		0x08, 0x10, 0x11, 0x12, 0x13, /* SCID len=8, SCID bytes */
+		0x14, 0x15, 0x16, 0x17,
+		0x00,                         /* Token length = 0 */
+		0x01,                         /* Payload length = 1 (PN only) */
+		0x00,                         /* Packet number = 0 */
+	};
+	struct quic_long_header_info info;
+	int ret;
+
+	ret = quic_parse_long_header(&info, packet, sizeof(packet));
+	zassert_ok(ret, "Reference packet must parse (%d)", ret);
+
+	for (size_t prefix = 0; prefix < sizeof(packet); prefix++) {
+		memset(&info, 0, sizeof(info));
+
+		ret = quic_parse_long_header(&info, packet, prefix);
+		if (ret != 0) {
+			continue;
+		}
+
+		zassert_true(info.total_len <= prefix,
+			     "Prefix of %zu bytes accepted with total_len %zu",
+			     prefix, info.total_len);
+	}
 }
 
 ZTEST(net_socket_quic, test_340_quic_check_retransmissions)
@@ -2673,11 +4171,11 @@ static void server_uni_thread(void *p1, void *p2, void *p3)
 			break;
 		}
 
-		ret = zsock_send(stream_send_sock, buf, len, 0);
+		ret = quic_test_send_all(stream_send_sock, buf, len);
 		if (ret < 0) {
-			data->error = -errno;
+			data->error = ret;
 			LOG_DBG("Stream send failed (%d)", data->error);
-			break;
+			goto out;
 		}
 
 		k_msleep(10);
@@ -2768,6 +4266,7 @@ static void quic_server_and_client_uni(const char *server, const char *client,
 	data.error = 0;
 	data.stream_recv_sock = -1;
 	data.connected_sock = -1;
+	data.accept_delay_ms = 0;
 	data.test_done = false;
 
 	/* Start listening on the server socket in a separate thread */
@@ -2979,6 +4478,7 @@ static void quic_stream_type_roundtrip_uni(const char *server, const char *clien
 	data.error = 0;
 	data.stream_recv_sock = -1;
 	data.connected_sock = -1;
+	data.accept_delay_ms = 0;
 	data.test_done = false;
 
 	tid = k_thread_create(&server_thread_data, server_thread_stack,
@@ -3336,6 +4836,7 @@ static void quic_server_and_client_with_client_cert(const char *server,
 	cert_data.error = 0;
 	cert_data.connected_sock = -1;
 	cert_data.stream_recv_sock = -1;
+	cert_data.accept_delay_ms = 0;
 	cert_data.test_done = false;
 
 	/* Start server thread */
@@ -3454,7 +4955,8 @@ static void quic_server_and_client_with_server_cert(const char *server,
 						    const char *client,
 						    int client_verify_mode,
 						    bool setup_client_ca,
-						    bool expect_success)
+						    bool expect_success,
+						    const char *client_hostname)
 {
 	struct net_sockaddr_storage server_addr;
 	struct net_sockaddr_storage client_addr;
@@ -3512,6 +5014,7 @@ static void quic_server_and_client_with_server_cert(const char *server,
 	server_auth_data.error = 0;
 	server_auth_data.connected_sock = -1;
 	server_auth_data.stream_recv_sock = -1;
+	server_auth_data.accept_delay_ms = 0;
 	server_auth_data.test_done = false;
 
 	tid = k_thread_create(&server_auth_thread_data, server_auth_thread_stack,
@@ -3539,6 +5042,13 @@ static void quic_server_and_client_with_server_cert(const char *server,
 				       ZSOCK_TLS_PEER_VERIFY,
 				       &client_verify_mode, sizeof(client_verify_mode));
 		zassert_equal(ret, 0, "Failed to set client verify mode (%d)", -errno);
+	}
+
+	if (client_hostname != NULL) {
+		ret = zsock_setsockopt(client_sock, ZSOCK_SOL_TLS,
+				       ZSOCK_TLS_HOSTNAME,
+				       client_hostname, strlen(client_hostname));
+		zassert_equal(ret, 0, "Failed to set client hostname (%d)", -errno);
 	}
 
 	setup_alpn(client_sock, alpn_list, ARRAY_SIZE(alpn_list));
@@ -3617,6 +5127,372 @@ cleanup:
 	zassert_equal(ret, 0, "Failed to close server connection (%d)", ret);
 }
 
+static void quic_server_and_client_with_psk(const char *server, const char *client)
+{
+	struct net_sockaddr_storage server_addr;
+	struct net_sockaddr_storage client_addr;
+	sec_tag_t sec_tags[] = {
+		QUIC_EXTERNAL_PSK_TAG,
+	};
+	static const char * const alpn_list[] = {
+		"test-quic-psk",
+		NULL
+	};
+	static uint8_t tx_buf[] = "Hello with external PSK!";
+	static uint8_t rx_buf[64];
+	struct zsock_pollfd pfd;
+	int server_sock, client_sock, client_stream_sock = -1, server_stream_sock;
+	int server_connected_sock = -1;
+	k_tid_t tid;
+	int ret;
+
+#define SERVER_PSK_STACK_SIZE 2048
+	static K_THREAD_STACK_DEFINE(server_psk_thread_stack, SERVER_PSK_STACK_SIZE);
+	static struct k_thread server_psk_thread_data;
+	static struct config server_psk_data;
+
+	ret = k_sem_init(&server_psk_data.sem, 0, 1);
+	zassert_ok(ret, "Failed to initialize semaphore (%d)", ret);
+
+	ret = net_ipaddr_parse(server, strlen(server),
+			       (struct net_sockaddr *)&server_addr);
+	zassert_true(ret, "Failed to parse server IP address %s", server);
+
+	ret = net_ipaddr_parse(client, strlen(client),
+			       (struct net_sockaddr *)&client_addr);
+	zassert_true(ret, "Failed to parse client IP address %s", client);
+
+	prepare_quic_socket(&server_sock, NULL,
+			    (const struct net_sockaddr *)&server_addr);
+	prepare_quic_socket(&client_sock,
+			    (const struct net_sockaddr *)&server_addr,
+			    (const struct net_sockaddr *)&client_addr);
+
+	zassert_true(server_sock >= 0, "Failed to create server socket");
+	zassert_true(client_sock >= 0, "Failed to create client socket");
+
+	setup_quic_certs(server_sock, sec_tags, ARRAY_SIZE(sec_tags));
+	setup_alpn(server_sock, alpn_list, ARRAY_SIZE(alpn_list));
+
+	server_psk_data.sock = server_sock;
+	server_psk_data.counter = 1;
+	server_psk_data.error = 0;
+	server_psk_data.connected_sock = -1;
+	server_psk_data.stream_recv_sock = -1;
+	server_psk_data.test_done = false;
+
+	tid = k_thread_create(&server_psk_thread_data, server_psk_thread_stack,
+			      K_THREAD_STACK_SIZEOF(server_psk_thread_stack),
+			      server_thread, &server_psk_data, NULL, NULL,
+			      K_PRIO_PREEMPT(1), 0, K_FOREVER);
+
+	if (IS_ENABLED(CONFIG_THREAD_NAME)) {
+		k_thread_name_set(&server_psk_thread_data, "quic_srv_psk");
+	}
+
+	k_thread_start(tid);
+
+	ret = k_sem_take(&server_psk_data.sem, K_FOREVER);
+	zassert_ok(ret, "Failed to take semaphore (%d)", ret);
+
+	setup_quic_certs(client_sock, sec_tags, ARRAY_SIZE(sec_tags));
+	setup_alpn(client_sock, alpn_list, ARRAY_SIZE(alpn_list));
+
+	client_stream_sock = quic_stream_open(client_sock, QUIC_STREAM_CLIENT,
+					      QUIC_STREAM_BIDIRECTIONAL, 0);
+	zassert_true(client_stream_sock >= 0, "Failed to open client stream (%d)",
+		     client_stream_sock);
+
+	ret = zsock_send(client_stream_sock, tx_buf, sizeof(tx_buf), 0);
+	zassert_equal(ret, sizeof(tx_buf), "Failed to send data (%d)", -errno);
+
+	pfd.fd = client_stream_sock;
+	pfd.events = ZSOCK_POLLIN;
+	pfd.revents = 0;
+
+	ret = zsock_poll(&pfd, 1, SYS_FOREVER_MS);
+	zassert_true(ret >= 0, "Poll failed (%d)", -errno);
+
+	ret = zsock_recv(client_stream_sock, rx_buf, sizeof(rx_buf), 0);
+	zassert_true(ret > 0, "Failed to receive data (%d)", -errno);
+	zassert_mem_equal(tx_buf, rx_buf, sizeof(tx_buf), "Received PSK echo mismatch");
+
+	server_psk_data.test_done = true;
+
+	if (client_stream_sock >= 0) {
+		ret = zsock_close(client_stream_sock);
+		zassert_equal(ret, 0, "Failed to close client stream (%d)", ret);
+	}
+
+	ret = k_thread_join(&server_psk_thread_data, K_MSEC(500));
+	zassert_equal(ret, 0, "Cannot join thread (%d)", ret);
+
+	zassert_equal(server_psk_data.error, 0, "Server thread reported error (%d)",
+		      server_psk_data.error);
+
+	server_stream_sock = server_psk_data.stream_recv_sock;
+	zassert_true(server_stream_sock >= 0, "Invalid server stream socket (%d)",
+		     server_stream_sock);
+
+	ret = quic_stream_close(server_stream_sock);
+	zassert_equal(ret, 0, "Failed to close server stream %d (%d)",
+		      server_stream_sock, ret);
+
+	server_connected_sock = server_psk_data.connected_sock;
+	zassert_true(server_connected_sock >= 0, "Invalid connected socket (%d)",
+		     server_connected_sock);
+
+	ret = quic_connection_close(server_connected_sock);
+	zassert_equal(ret, 0, "Failed to close server connection %d (%d)",
+		      server_connected_sock, ret);
+
+	ret = quic_connection_close(client_sock);
+	zassert_equal(ret, 0, "Failed to close client connection (%d)", ret);
+
+	ret = quic_connection_close(server_sock);
+	zassert_equal(ret, 0, "Failed to close server connection (%d)", ret);
+}
+
+static void quic_server_and_client_with_session_resumption(const char *server, const char *client,
+							   uint32_t ticket_early_data_size)
+{
+	struct net_sockaddr_storage server_addr;
+	struct net_sockaddr_storage client_addr;
+	sec_tag_t server_sec_tags[] = {
+		SERVER_CERTIFICATE_TAG,
+	};
+	sec_tag_t client_sec_tags[] = {
+		CA_CERTIFICATE_TAG,
+	};
+	static const char * const alpn_list[] = {
+		"test-quic-ticket",
+		NULL
+	};
+	static uint8_t tx_buf[] = "Hello with session resumption!";
+	static uint8_t rx_buf[96];
+	struct quic_session_state session_state = { 0 };
+	struct zsock_pollfd pfd;
+	int server_sock = -1, client_sock = -1, client_stream_sock = -1;
+	int server_connected_sock = -1, server_stream_sock = -1;
+	int enable_session_tickets = 1;
+	int ret;
+	net_socklen_t optlen;
+	k_tid_t tid;
+
+#define SERVER_TICKET_STACK_SIZE 2048
+	static K_THREAD_STACK_DEFINE(server_ticket_thread_stack, SERVER_TICKET_STACK_SIZE);
+	static struct k_thread server_ticket_thread_data;
+	static struct config server_ticket_data;
+	uint32_t expected_early_data_size;
+
+	ret = k_sem_init(&server_ticket_data.sem, 0, 1);
+	zassert_ok(ret, "Failed to initialize semaphore (%d)", ret);
+
+	ret = net_ipaddr_parse(server, strlen(server),
+			       (struct net_sockaddr *)&server_addr);
+	zassert_true(ret, "Failed to parse server IP address %s", server);
+
+	ret = net_ipaddr_parse(client, strlen(client),
+			       (struct net_sockaddr *)&client_addr);
+	zassert_true(ret, "Failed to parse client IP address %s", client);
+
+	prepare_quic_socket(&server_sock, NULL,
+			    (const struct net_sockaddr *)&server_addr);
+	prepare_quic_socket(&client_sock,
+			    (const struct net_sockaddr *)&server_addr,
+			    (const struct net_sockaddr *)&client_addr);
+
+	zassert_true(server_sock >= 0, "Failed to create server socket");
+	zassert_true(client_sock >= 0, "Failed to create client socket");
+
+	ret = zsock_setsockopt(server_sock, ZSOCK_SOL_QUIC,
+			       ZSOCK_QUIC_SO_SESSION_TICKET_ENABLE,
+			       &enable_session_tickets,
+			       sizeof(enable_session_tickets));
+	zassert_equal(ret, 0, "Failed to enable session tickets (%d)", -errno);
+
+	ret = zsock_setsockopt(server_sock, ZSOCK_SOL_QUIC,
+			       ZSOCK_QUIC_SO_MAX_EARLY_DATA_SIZE,
+			       &ticket_early_data_size,
+			       sizeof(ticket_early_data_size));
+	if (IS_ENABLED(CONFIG_QUIC_0RTT) || ticket_early_data_size == 0U) {
+		zassert_equal(ret, 0, "Failed to set ticket early-data size (%d)", -errno);
+	} else {
+		zassert_equal(ret, -1, "Expected non-zero 0-RTT policy to be rejected");
+		zassert_equal(errno, ENOTSUP, "Expected ENOTSUP, got %d", errno);
+	}
+
+	setup_quic_certs(server_sock, server_sec_tags, ARRAY_SIZE(server_sec_tags));
+	setup_quic_certs(client_sock, client_sec_tags, ARRAY_SIZE(client_sec_tags));
+	setup_alpn(server_sock, alpn_list, ARRAY_SIZE(alpn_list));
+	setup_alpn(client_sock, alpn_list, ARRAY_SIZE(alpn_list));
+
+	server_ticket_data.sock = server_sock;
+	server_ticket_data.counter = 1;
+	server_ticket_data.error = 0;
+	server_ticket_data.connected_sock = -1;
+	server_ticket_data.stream_recv_sock = -1;
+	server_ticket_data.test_done = false;
+
+	tid = k_thread_create(&server_ticket_thread_data, server_ticket_thread_stack,
+			      K_THREAD_STACK_SIZEOF(server_ticket_thread_stack),
+			      server_thread, &server_ticket_data, NULL, NULL,
+			      K_PRIO_PREEMPT(1), 0, K_FOREVER);
+
+	if (IS_ENABLED(CONFIG_THREAD_NAME)) {
+		k_thread_name_set(&server_ticket_thread_data, "quic_ticket_srv");
+	}
+
+	k_thread_start(tid);
+
+	ret = k_sem_take(&server_ticket_data.sem, K_FOREVER);
+	zassert_ok(ret, "Failed to take semaphore (%d)", ret);
+
+	client_stream_sock = quic_stream_open(client_sock, QUIC_STREAM_CLIENT,
+					      QUIC_STREAM_BIDIRECTIONAL, 0);
+	zassert_true(client_stream_sock >= 0, "Failed to open client stream (%d)",
+		     client_stream_sock);
+
+	ret = zsock_send(client_stream_sock, tx_buf, sizeof(tx_buf), 0);
+	zassert_equal(ret, sizeof(tx_buf), "Failed to send data (%d)", -errno);
+
+	pfd.fd = client_stream_sock;
+	pfd.events = ZSOCK_POLLIN;
+	pfd.revents = 0;
+
+	ret = zsock_poll(&pfd, 1, SYS_FOREVER_MS);
+	zassert_true(ret >= 0, "Poll failed (%d)", -errno);
+
+	ret = zsock_recv(client_stream_sock, rx_buf, sizeof(rx_buf), 0);
+	zassert_true(ret > 0, "Failed to receive data (%d)", -errno);
+	zassert_mem_equal(tx_buf, rx_buf, sizeof(tx_buf), "Received ticket echo mismatch");
+
+	for (int attempt = 0; attempt < 50; attempt++) {
+		optlen = sizeof(session_state);
+		ret = zsock_getsockopt(client_sock, ZSOCK_SOL_QUIC,
+				       ZSOCK_QUIC_SO_SESSION_STATE,
+				       &session_state, &optlen);
+		if (ret == 0) {
+			break;
+		}
+
+		k_sleep(K_MSEC(20));
+	}
+
+	zassert_equal(ret, 0, "Failed to export session state (%d)", -errno);
+	zassert_equal(optlen, sizeof(session_state), "Unexpected session state size %u",
+		      optlen);
+	zassert_equal(session_state.version, QUIC_SESSION_STATE_VERSION,
+		      "Unexpected session state version %u", session_state.version);
+	zassert_true(session_state.ticket_len > 0U, "Expected a non-empty session ticket");
+	zassert_true(session_state.psk_len > 0U, "Expected a non-empty resumption PSK");
+	/* RFC 9001 4.6.1: QUIC advertises the fixed 0xffffffff sentinel in the
+	 * ticket, so a resumable 0-RTT state remembers that value (not the
+	 * server's byte cap); the real limit comes from transport parameters.
+	 */
+	expected_early_data_size = (IS_ENABLED(CONFIG_QUIC_0RTT) && ticket_early_data_size > 0U) ?
+		UINT32_MAX : 0U;
+	zassert_equal(session_state.max_early_data_size, expected_early_data_size,
+		      "Unexpected remembered early-data size %" PRIu32,
+		      session_state.max_early_data_size);
+	zassert_true(session_state.transport_params.valid,
+		     "Expected remembered transport parameters in session state");
+	zassert_equal(session_state.transport_params.initial_max_data,
+		      CONFIG_QUIC_INITIAL_MAX_DATA,
+		      "Unexpected remembered initial_max_data");
+	zassert_equal(session_state.transport_params.initial_max_stream_data_bidi_local,
+		      CONFIG_QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL,
+		      "Unexpected remembered bidi_local stream data limit");
+	zassert_equal(session_state.transport_params.initial_max_stream_data_bidi_remote,
+		      CONFIG_QUIC_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE,
+		      "Unexpected remembered bidi_remote stream data limit");
+	zassert_equal(session_state.transport_params.initial_max_stream_data_uni,
+		      CONFIG_QUIC_INITIAL_MAX_STREAM_DATA_UNI,
+		      "Unexpected remembered uni stream data limit");
+	zassert_equal(session_state.transport_params.initial_max_streams_bidi,
+		      CONFIG_QUIC_INITIAL_MAX_STREAMS_BIDI,
+		      "Unexpected remembered bidi stream count limit");
+	zassert_equal(session_state.transport_params.initial_max_streams_uni,
+		      CONFIG_QUIC_INITIAL_MAX_STREAMS_UNI,
+		      "Unexpected remembered uni stream count limit");
+
+	server_ticket_data.test_done = true;
+
+	ret = zsock_close(client_stream_sock);
+	zassert_equal(ret, 0, "Failed to close client stream (%d)", ret);
+	client_stream_sock = -1;
+
+	ret = k_thread_join(&server_ticket_thread_data, K_MSEC(500));
+	zassert_equal(ret, 0, "Cannot join thread (%d)", ret);
+
+	zassert_equal(server_ticket_data.error, 0, "Server thread reported error (%d)",
+		      server_ticket_data.error);
+
+	server_stream_sock = server_ticket_data.stream_recv_sock;
+	server_connected_sock = server_ticket_data.connected_sock;
+
+	zassert_true(server_stream_sock >= 0, "Invalid server stream socket (%d)",
+		     server_stream_sock);
+	zassert_true(server_connected_sock >= 0, "Invalid connected socket (%d)",
+		     server_connected_sock);
+
+	ret = quic_stream_close(server_stream_sock);
+	zassert_equal(ret, 0, "Failed to close server stream %d (%d)",
+		      server_stream_sock, ret);
+
+	ret = quic_connection_close(server_connected_sock);
+	zassert_equal(ret, 0, "Failed to close server connection %d (%d)",
+		      server_connected_sock, ret);
+
+	ret = quic_connection_close(client_sock);
+	zassert_equal(ret, 0, "Failed to close client connection (%d)", ret);
+	client_sock = -1;
+
+	if (server_addr.ss_family == NET_AF_INET) {
+		struct net_sockaddr_in *addr = net_sin((struct net_sockaddr *)&client_addr);
+
+		addr->sin_port = net_htons(net_ntohs(addr->sin_port) + 1U);
+	} else {
+		struct net_sockaddr_in6 *addr = net_sin6((struct net_sockaddr *)&client_addr);
+
+		addr->sin6_port = net_htons(net_ntohs(addr->sin6_port) + 1U);
+	}
+
+	prepare_quic_socket(&client_sock,
+			    (const struct net_sockaddr *)&server_addr,
+			    (const struct net_sockaddr *)&client_addr);
+
+	zassert_true(client_sock >= 0, "Failed to create resumed client socket");
+
+	setup_alpn(client_sock, alpn_list, ARRAY_SIZE(alpn_list));
+	setup_quic_certs(client_sock, client_sec_tags, ARRAY_SIZE(client_sec_tags));
+
+	ret = zsock_setsockopt(client_sock, ZSOCK_SOL_QUIC,
+			       ZSOCK_QUIC_SO_SESSION_STATE,
+			       &session_state, sizeof(session_state));
+	zassert_equal(ret, 0, "Failed to import session state (%d)", -errno);
+
+	{
+		struct quic_session_state imported_state = { 0 };
+
+		optlen = sizeof(imported_state);
+		ret = zsock_getsockopt(client_sock, ZSOCK_SOL_QUIC,
+				       ZSOCK_QUIC_SO_SESSION_STATE,
+				       &imported_state, &optlen);
+		zassert_equal(ret, 0, "Failed to read imported session state (%d)", -errno);
+		zassert_equal(optlen, sizeof(imported_state),
+			      "Unexpected imported session state size %u", optlen);
+		zassert_mem_equal(&session_state, &imported_state, sizeof(session_state),
+				  "Imported session state mismatch");
+	}
+
+	ret = quic_connection_close(client_sock);
+	zassert_equal(ret, 0, "Failed to close resumed client connection (%d)", ret);
+
+	ret = quic_connection_close(server_sock);
+	zassert_equal(ret, 0, "Failed to close server connection (%d)", ret);
+}
+
 ZTEST(net_socket_quic, test_410_client_cert_optional)
 {
 	int ret;
@@ -3671,7 +5547,7 @@ ZTEST(net_socket_quic, test_440_client_requires_server_ca_by_default)
 
 	quic_server_and_client_with_server_cert(LOCAL_ADDR_IPV4_STR3,
 						REMOTE_ADDR_IPV4_STR3,
-						-1, false, false);
+						-1, false, false, NULL);
 }
 
 ZTEST(net_socket_quic, test_450_client_can_disable_server_verification)
@@ -3684,7 +5560,221 @@ ZTEST(net_socket_quic, test_450_client_can_disable_server_verification)
 	quic_server_and_client_with_server_cert(LOCAL_ADDR_IPV4_STR3,
 						REMOTE_ADDR_IPV4_STR3,
 						MBEDTLS_SSL_VERIFY_NONE,
-						false, true);
+						false, true, NULL);
+}
+
+ZTEST(net_socket_quic, test_456_server_cert_matching_hostname_is_accepted)
+{
+	int ret;
+
+	ret = loopback_set_packet_drop_ratio(0.0);
+	zassert_ok(ret, "Failed to set packet drop ratio (%d)", ret);
+
+	/* The test server certificate carries CN=localhost and a matching
+	 * subjectAltName.
+	 */
+	quic_server_and_client_with_server_cert(LOCAL_ADDR_IPV4_STR3,
+						REMOTE_ADDR_IPV4_STR3,
+						MBEDTLS_SSL_VERIFY_REQUIRED,
+						true, true, "localhost");
+}
+
+ZTEST(net_socket_quic, test_457_server_cert_wrong_hostname_is_rejected)
+{
+	int ret;
+
+	ret = loopback_set_packet_drop_ratio(0.0);
+	zassert_ok(ret, "Failed to set packet drop ratio (%d)", ret);
+
+	/* Same certificate, issued by a CA the client trusts, but for a
+	 * different name. Required verification must reject it.
+	 */
+	quic_server_and_client_with_server_cert(LOCAL_ADDR_IPV4_STR3,
+						REMOTE_ADDR_IPV4_STR3,
+						MBEDTLS_SSL_VERIFY_REQUIRED,
+						true, false, "not-the-server.example.com");
+}
+
+/* A ClientHello whose fixed part is well formed. The extensions length is
+ * filled in per test so the parser can be pushed past the end of the buffer.
+ */
+#define TEST_CH_EXT_LEN_OFFSET 41U
+
+static const uint8_t test_client_hello[] = {
+	0x03, 0x03,                   /* Legacy version TLS 1.2 */
+	0x00, 0x01, 0x02, 0x03, 0x04, /* Client random (32 bytes) */
+	0x05, 0x06, 0x07, 0x08, 0x09,
+	0x0a, 0x0b, 0x0c, 0x0d, 0x0e,
+	0x0f, 0x10, 0x11, 0x12, 0x13,
+	0x14, 0x15, 0x16, 0x17, 0x18,
+	0x19, 0x1a, 0x1b, 0x1c, 0x1d,
+	0x1e, 0x1f,
+	0x00,                         /* Legacy session ID length = 0 */
+	0x00, 0x02, 0x13, 0x01,       /* Cipher suites: TLS_AES_128_GCM_SHA256 */
+	0x01, 0x00,                   /* Compression methods: null */
+	0x00, 0x00,                   /* Extensions length (patched per test) */
+};
+
+ZTEST(net_socket_quic, test_452_client_hello_extensions_length_must_fit)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	uint8_t hello[sizeof(test_client_hello)];
+	struct quic_tls_context ctx = { 0 };
+	int ret;
+
+	ep->is_server = true;
+	ctx.ep = ep;
+
+	memcpy(hello, test_client_hello, sizeof(hello));
+
+	/* Claim 65535 bytes of extensions in a buffer that holds none. */
+	hello[TEST_CH_EXT_LEN_OFFSET] = 0xff;
+	hello[TEST_CH_EXT_LEN_OFFSET + 1] = 0xff;
+
+	ret = parse_client_hello(&ctx, hello, sizeof(hello), hello, sizeof(hello));
+	zassert_equal(ret, -EINVAL,
+		      "Extensions length past the end of the message must be rejected (%d)",
+		      ret);
+}
+
+ZTEST(net_socket_quic, test_451_client_hello_chacha20_only_is_refused)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	uint8_t hello[sizeof(test_client_hello)];
+	struct quic_tls_context ctx = { 0 };
+	int ret;
+
+	ep->is_server = true;
+	ctx.ep = ep;
+
+	memcpy(hello, test_client_hello, sizeof(hello));
+
+	/* Offer only TLS_CHACHA20_POLY1305_SHA256. Header protection for it is
+	 * not implemented, so the server must not select it.
+	 */
+	hello[37] = 0x13;
+	hello[38] = 0x03;
+
+	ret = parse_client_hello(&ctx, hello, sizeof(hello), hello, sizeof(hello));
+	zassert_equal(ret, -ENOTSUP,
+		      "A ChaCha20-only ClientHello must not be accepted (%d)", ret);
+}
+
+ZTEST(net_socket_quic, test_458_configured_cipher_suite_list_is_enforced)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	uint8_t hello[sizeof(test_client_hello)];
+	struct quic_tls_context ctx = { 0 };
+	int ret;
+
+	ep->is_server = true;
+	ctx.ep = ep;
+
+	/* Application restricts the server to AES-256 only. */
+	ctx.options.ciphersuites[0] = TLS_AES_256_GCM_SHA384;
+
+	memcpy(hello, test_client_hello, sizeof(hello));
+	/* The client offers AES-128, which is now excluded. */
+
+	ret = parse_client_hello(&ctx, hello, sizeof(hello), hello, sizeof(hello));
+	zassert_equal(ret, -ENOTSUP,
+		      "A suite outside the configured list must not be selected (%d)",
+		      ret);
+
+	/* With the offered suite allowed, selection proceeds normally. */
+	ctx.options.ciphersuites[0] = TLS_AES_128_GCM_SHA256;
+
+	ret = parse_client_hello(&ctx, hello, sizeof(hello), hello, sizeof(hello));
+	zassert_not_equal(ret, -ENOTSUP,
+			  "An allowed suite must still be selectable (%d)", ret);
+}
+
+ZTEST(net_socket_quic, test_459_server_hello_suite_must_come_from_our_offer)
+{
+	struct quic_tls_context ctx = { 0 };
+	uint8_t hello[40];
+	size_t pos = 0;
+	int ret;
+
+	/* Minimal ServerHello: version, random, empty session id echo, the
+	 * selected suite, compression, empty extensions.
+	 */
+	hello[pos++] = 0x03;
+	hello[pos++] = 0x03;
+	memset(&hello[pos], 0xab, 32);
+	pos += 32;
+	hello[pos++] = 0x00; /* Session ID echo length */
+	hello[pos++] = (TLS_AES_256_GCM_SHA384 >> 8) & 0xFF;
+	hello[pos++] = TLS_AES_256_GCM_SHA384 & 0xFF;
+	hello[pos++] = 0x00; /* Compression */
+	hello[pos++] = 0x00; /* Extensions length */
+	hello[pos++] = 0x00;
+
+	/* With an external PSK the ClientHello offers AES-128 only. A server
+	 * that declines the PSK must still not select a suite the offer left
+	 * out, even if the configured list would permit it.
+	 */
+	ctx.offered_suites[0] = TLS_AES_128_GCM_SHA256;
+	ctx.offered_suite_count = 1;
+
+	ret = parse_server_hello(&ctx, hello, sizeof(hello));
+	zassert_equal(ret, -ENOTSUP,
+		      "A suite absent from our offer must be rejected (%d)", ret);
+
+	/* The same suite passes the check once it is part of the offer; the
+	 * parse then fails later on the missing extensions instead.
+	 */
+	ctx.offered_suites[1] = TLS_AES_256_GCM_SHA384;
+	ctx.offered_suite_count = 2;
+
+	ret = parse_server_hello(&ctx, hello, sizeof(hello));
+	zassert_not_equal(ret, -ENOTSUP,
+			  "An offered suite must pass the offer check (%d)", ret);
+}
+
+ZTEST(net_socket_quic, test_453_client_hello_odd_cipher_suites_length)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	uint8_t hello[sizeof(test_client_hello)];
+	struct quic_tls_context ctx = { 0 };
+	int ret;
+
+	ep->is_server = true;
+	ctx.ep = ep;
+
+	memcpy(hello, test_client_hello, sizeof(hello));
+
+	/* An odd cipher suite list length makes the 2-byte read at the last
+	 * entry run one byte past the list.
+	 */
+	hello[35] = 0x00;
+	hello[36] = 0x01;
+
+	ret = parse_client_hello(&ctx, hello, sizeof(hello), hello, sizeof(hello));
+	zassert_equal(ret, -EINVAL,
+		      "Odd cipher suites length must be rejected (%d)", ret);
+}
+
+ZTEST(net_socket_quic, test_454_client_hello_every_truncation_is_safe)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	uint8_t hello[sizeof(test_client_hello)];
+
+	ep->is_server = true;
+
+	memcpy(hello, test_client_hello, sizeof(hello));
+
+	/* No prefix of a ClientHello may make the parser read past the length
+	 * it was handed. The return value is not interesting here; the point
+	 * is that none of these run off the end under a sanitizer.
+	 */
+	for (size_t prefix = 0; prefix <= sizeof(hello); prefix++) {
+		struct quic_tls_context ctx = { 0 };
+
+		ctx.ep = ep;
+
+		(void)parse_client_hello(&ctx, hello, prefix, hello, prefix);
+	}
 }
 
 ZTEST(net_socket_quic, test_455_required_peer_verification_rejects_empty_certificate)
@@ -3728,6 +5818,294 @@ ZTEST(net_socket_quic, test_460_required_peer_verification_rejects_finished_with
 			  "Handshake must not reach CONNECTED without peer certificate");
 }
 
+ZTEST(net_socket_quic, test_462_forged_finished_is_rejected)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	struct quic_tls_context ctx = { 0 };
+	/* Right length for SHA-256, wrong contents. */
+	static const uint8_t finished_body[32] = { 0 };
+	static const uint8_t finished_msg[4 + 32] = { 0 };
+	int ret;
+
+	ep->is_server = false;
+	ctx.ep = ep;
+	/* No peer verification, so the certificate check cannot be what
+	 * rejects this. The Finished MAC has to.
+	 */
+	ctx.options.verify_level = MBEDTLS_SSL_VERIFY_NONE;
+	ctx.peer_cert_len = 0;
+	ctx.ks.cipher_suite = TLS_AES_128_GCM_SHA256;
+	ctx.ks.hash_alg = PSA_ALG_SHA_256;
+	ctx.ks.hash_len = 32;
+
+	/* A running transcript is needed, otherwise the hash lookup fails
+	 * before the MAC is ever compared.
+	 */
+	zassert_equal(psa_hash_setup(&ctx.ks.transcript_hash, PSA_ALG_SHA_256),
+		      PSA_SUCCESS, "Failed to start transcript hash");
+
+	ret = process_handshake_message(&ctx, TLS_HS_FINISHED,
+					finished_body, sizeof(finished_body),
+					finished_msg, sizeof(finished_msg));
+	zassert_equal(ret, -EBADMSG,
+		      "Expected a Finished with a bad MAC to be rejected (%d)", ret);
+	zassert_not_equal(ctx.state, QUIC_TLS_STATE_CONNECTED,
+			  "Handshake must not reach CONNECTED on a forged Finished");
+
+	psa_hash_abort(&ctx.ks.transcript_hash);
+}
+
+ZTEST(net_socket_quic, test_464_certificate_without_certificate_verify_is_rejected)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	struct quic_tls_context ctx = { 0 };
+	static const uint8_t finished_body[32] = { 0 };
+	static const uint8_t finished_msg[4 + 32] = { 0 };
+	int ret;
+
+	ep->is_server = false;
+	ctx.ep = ep;
+	ctx.options.verify_level = MBEDTLS_SSL_VERIFY_NONE;
+	ctx.ks.cipher_suite = TLS_AES_128_GCM_SHA256;
+	ctx.ks.hash_alg = PSA_ALG_SHA_256;
+	ctx.ks.hash_len = 32;
+
+	/* The peer presented a certificate but never proved it holds the
+	 * matching private key.
+	 */
+	ctx.peer_cert_len = 64;
+	ctx.peer_cert_verified = false;
+
+	zassert_equal(psa_hash_setup(&ctx.ks.transcript_hash, PSA_ALG_SHA_256),
+		      PSA_SUCCESS, "Failed to start transcript hash");
+
+	ret = process_handshake_message(&ctx, TLS_HS_FINISHED,
+					finished_body, sizeof(finished_body),
+					finished_msg, sizeof(finished_msg));
+	zassert_equal(ret, -EACCES,
+		      "Finished must be refused when CertificateVerify is missing (%d)",
+		      ret);
+	zassert_not_equal(ctx.state, QUIC_TLS_STATE_CONNECTED,
+			  "Handshake must not reach CONNECTED without CertificateVerify");
+
+	/* With CertificateVerify accounted for, the handshake gets past this
+	 * check and is only stopped by the Finished MAC, confirming the check
+	 * above is specific to CertificateVerify.
+	 */
+	ctx.peer_cert_verified = true;
+
+	ret = process_handshake_message(&ctx, TLS_HS_FINISHED,
+					finished_body, sizeof(finished_body),
+					finished_msg, sizeof(finished_msg));
+	zassert_equal(ret, -EBADMSG,
+		      "Expected the Finished MAC to be what fails now (%d)", ret);
+
+	psa_hash_abort(&ctx.ks.transcript_hash);
+}
+
+ZTEST(net_socket_quic, test_463_finished_wrong_length_is_rejected)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	struct quic_tls_context ctx = { 0 };
+	static const uint8_t finished_body[8] = { 0 };
+	static const uint8_t finished_msg[4 + 8] = { 0 };
+	int ret;
+
+	ep->is_server = false;
+	ctx.ep = ep;
+	ctx.options.verify_level = MBEDTLS_SSL_VERIFY_NONE;
+	ctx.ks.cipher_suite = TLS_AES_128_GCM_SHA256;
+	ctx.ks.hash_alg = PSA_ALG_SHA_256;
+	ctx.ks.hash_len = 32;
+
+	ret = process_handshake_message(&ctx, TLS_HS_FINISHED,
+					finished_body, sizeof(finished_body),
+					finished_msg, sizeof(finished_msg));
+	zassert_equal(ret, -EBADMSG,
+		      "Expected a short Finished to be rejected (%d)", ret);
+}
+
+/* RFC 9001 6: the TLS KeyUpdate message is prohibited in QUIC and must be
+ * rejected as a protocol violation, not silently ignored.
+ */
+ZTEST(net_socket_quic, test_461_tls_keyupdate_is_rejected)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	struct quic_tls_context ctx = { 0 };
+	static const uint8_t body[] = { 0x00 }; /* update_not_requested */
+	static const uint8_t full_msg[] = { TLS_HS_KEY_UPDATE, 0x00, 0x00, 0x01, 0x00 };
+	int ret;
+
+	ep->is_server = true;
+	ctx.ep = ep;
+
+	ret = process_handshake_message(&ctx, TLS_HS_KEY_UPDATE,
+					body, sizeof(body), full_msg, sizeof(full_msg));
+	zassert_equal(ret, -EPROTO,
+		      "TLS KeyUpdate must be rejected with -EPROTO (%d)", ret);
+}
+
+ZTEST(net_socket_quic, test_465_external_psk_handshake_can_exchange_data)
+{
+	int ret;
+
+	Z_TEST_SKIP_IFNDEF(MBEDTLS_SSL_HANDSHAKE_WITH_PSK_ENABLED);
+
+	ret = loopback_set_packet_drop_ratio(0.0);
+	zassert_ok(ret, "Failed to set packet drop ratio (%d)", ret);
+
+	quic_server_and_client_with_psk(LOCAL_ADDR_IPV4_STR3, REMOTE_ADDR_IPV4_STR3);
+}
+
+ZTEST(net_socket_quic, test_466_session_ticket_resumption_round_trips_0rtt_policy)
+{
+	int ret;
+
+	ret = loopback_set_packet_drop_ratio(0.0);
+	zassert_ok(ret, "Failed to set packet drop ratio (%d)", ret);
+
+	quic_server_and_client_with_session_resumption(LOCAL_ADDR_IPV4_STR3,
+							 REMOTE_ADDR_IPV4_STR3,
+							 4096U);
+}
+
+ZTEST(net_socket_quic, test_467_session_ticket_resumption_round_trips_disabled_0rtt_policy)
+{
+	int ret;
+
+	ret = loopback_set_packet_drop_ratio(0.0);
+	zassert_ok(ret, "Failed to set packet drop ratio (%d)", ret);
+
+	quic_server_and_client_with_session_resumption(LOCAL_ADDR_IPV4_STR3,
+							 REMOTE_ADDR_IPV4_STR3,
+							 0U);
+}
+
+ZTEST(net_socket_quic, test_468_resumed_transport_params_reject_lower_early_data_limits)
+{
+	static const uint8_t original_dcid[] = {
+		0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+	};
+	static const uint8_t initial_scid[] = {
+		0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+	};
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	size_t pos = 0;
+	int ret;
+
+	ep->is_server = false;
+	ep->crypto.tls.is_initialized = true;
+	ep->crypto.tls.session_state_valid = true;
+	ep->crypto.tls.early_data_accepted = true;
+	ep->crypto.tls.session_state.transport_params.valid = true;
+	ep->crypto.tls.session_state.transport_params.initial_max_data = 4096U;
+	ep->crypto.tls.session_state.transport_params.initial_max_stream_data_bidi_local = 2048U;
+	ep->crypto.tls.session_state.transport_params.initial_max_stream_data_bidi_remote = 2048U;
+	ep->crypto.tls.session_state.transport_params.initial_max_stream_data_uni = 1024U;
+	ep->crypto.tls.session_state.transport_params.initial_max_streams_bidi = 4U;
+	ep->crypto.tls.session_state.transport_params.initial_max_streams_uni = 4U;
+	ep->token.client_initial_dcid_len = sizeof(original_dcid);
+	memcpy(ep->token.client_initial_dcid, original_dcid, sizeof(original_dcid));
+	ep->peer_cid_len = sizeof(initial_scid);
+	memcpy(ep->peer_cid, initial_scid, sizeof(initial_scid));
+
+	pos += append_cid_transport_param(&ep->crypto.tls.peer_tp[pos],
+					  sizeof(ep->crypto.tls.peer_tp) - pos,
+					  QUIC_ORIGINAL_DESTINATION_CONNECTION_ID,
+					  original_dcid, sizeof(original_dcid));
+	pos += append_cid_transport_param(&ep->crypto.tls.peer_tp[pos],
+					  sizeof(ep->crypto.tls.peer_tp) - pos,
+					  QUIC_INITIAL_SOURCE_CONNECTION_ID,
+					  initial_scid, sizeof(initial_scid));
+	pos += append_varint_transport_param(&ep->crypto.tls.peer_tp[pos],
+					     sizeof(ep->crypto.tls.peer_tp) - pos,
+					     QUIC_INITIAL_MAX_DATA, 2048U);
+	pos += append_varint_transport_param(&ep->crypto.tls.peer_tp[pos],
+					     sizeof(ep->crypto.tls.peer_tp) - pos,
+					     QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, 2048U);
+	pos += append_varint_transport_param(&ep->crypto.tls.peer_tp[pos],
+					     sizeof(ep->crypto.tls.peer_tp) - pos,
+					     QUIC_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE, 2048U);
+	pos += append_varint_transport_param(&ep->crypto.tls.peer_tp[pos],
+					     sizeof(ep->crypto.tls.peer_tp) - pos,
+					     QUIC_INITIAL_MAX_STREAM_DATA_UNI, 1024U);
+	pos += append_varint_transport_param(&ep->crypto.tls.peer_tp[pos],
+					     sizeof(ep->crypto.tls.peer_tp) - pos,
+					     QUIC_INITIAL_MAX_STREAMS_BIDI, 4U);
+	pos += append_varint_transport_param(&ep->crypto.tls.peer_tp[pos],
+					     sizeof(ep->crypto.tls.peer_tp) - pos,
+					     QUIC_INITIAL_MAX_STREAMS_UNI, 4U);
+	ep->crypto.tls.peer_tp_len = pos;
+
+	ret = parse_peer_transport_params(ep);
+	zassert_equal(ret, -EPROTO,
+		      "Lower resumed early-data transport params must fail (%d)", ret);
+}
+
+ZTEST(net_socket_quic, test_469_resumed_transport_params_accept_equal_or_larger_limits)
+{
+	static const uint8_t original_dcid[] = {
+		0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+	};
+	static const uint8_t initial_scid[] = {
+		0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+	};
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	size_t pos = 0;
+	int ret;
+
+	ep->is_server = false;
+	ep->crypto.tls.is_initialized = true;
+	ep->crypto.tls.session_state_valid = true;
+	ep->crypto.tls.early_data_accepted = true;
+	ep->crypto.tls.session_state.transport_params.valid = true;
+	ep->crypto.tls.session_state.transport_params.initial_max_data = 2048U;
+	ep->crypto.tls.session_state.transport_params.initial_max_stream_data_bidi_local = 1024U;
+	ep->crypto.tls.session_state.transport_params.initial_max_stream_data_bidi_remote = 1024U;
+	ep->crypto.tls.session_state.transport_params.initial_max_stream_data_uni = 512U;
+	ep->crypto.tls.session_state.transport_params.initial_max_streams_bidi = 2U;
+	ep->crypto.tls.session_state.transport_params.initial_max_streams_uni = 2U;
+	ep->token.client_initial_dcid_len = sizeof(original_dcid);
+	memcpy(ep->token.client_initial_dcid, original_dcid, sizeof(original_dcid));
+	ep->peer_cid_len = sizeof(initial_scid);
+	memcpy(ep->peer_cid, initial_scid, sizeof(initial_scid));
+
+	pos += append_cid_transport_param(&ep->crypto.tls.peer_tp[pos],
+					  sizeof(ep->crypto.tls.peer_tp) - pos,
+					  QUIC_ORIGINAL_DESTINATION_CONNECTION_ID,
+					  original_dcid, sizeof(original_dcid));
+	pos += append_cid_transport_param(&ep->crypto.tls.peer_tp[pos],
+					  sizeof(ep->crypto.tls.peer_tp) - pos,
+					  QUIC_INITIAL_SOURCE_CONNECTION_ID,
+					  initial_scid, sizeof(initial_scid));
+	pos += append_varint_transport_param(&ep->crypto.tls.peer_tp[pos],
+					     sizeof(ep->crypto.tls.peer_tp) - pos,
+					     QUIC_INITIAL_MAX_DATA, 4096U);
+	pos += append_varint_transport_param(&ep->crypto.tls.peer_tp[pos],
+					     sizeof(ep->crypto.tls.peer_tp) - pos,
+					     QUIC_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL, 1024U);
+	pos += append_varint_transport_param(&ep->crypto.tls.peer_tp[pos],
+					     sizeof(ep->crypto.tls.peer_tp) - pos,
+					     QUIC_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE, 2048U);
+	pos += append_varint_transport_param(&ep->crypto.tls.peer_tp[pos],
+					     sizeof(ep->crypto.tls.peer_tp) - pos,
+					     QUIC_INITIAL_MAX_STREAM_DATA_UNI, 1024U);
+	pos += append_varint_transport_param(&ep->crypto.tls.peer_tp[pos],
+					     sizeof(ep->crypto.tls.peer_tp) - pos,
+					     QUIC_INITIAL_MAX_STREAMS_BIDI, 3U);
+	pos += append_varint_transport_param(&ep->crypto.tls.peer_tp[pos],
+					     sizeof(ep->crypto.tls.peer_tp) - pos,
+					     QUIC_INITIAL_MAX_STREAMS_UNI, 4U);
+	ep->crypto.tls.peer_tp_len = pos;
+
+	ret = parse_peer_transport_params(ep);
+	zassert_ok(ret, "Equal or larger resumed early-data transport params must pass (%d)",
+		   ret);
+	zassert_true(ep->peer_params.parsed, "Peer transport params should be marked parsed");
+	zassert_equal(ep->tx_fc.max_data, 4096U,
+		      "Expected parsed initial_max_data to update connection flow control");
+}
+
 #define LOCAL_ADDR_IPV4_STR4 "127.0.0.1:54324"
 #define REMOTE_ADDR_IPV4_STR4 "127.0.0.1:19996"
 
@@ -3766,6 +6144,7 @@ ZTEST(net_socket_quic, test_470_connection_statistics_track_traffic)
 					  tx_buf, sizeof(tx_buf),
 					  rx_buf, sizeof(rx_buf),
 					  sizeof(tx_buf),
+					  0,
 					  &client_stats, &server_stats);
 	copy_quic_global_stats(&stats_after);
 #if defined(CONFIG_QUIC_STATS_HISTORY)
@@ -3813,6 +6192,1582 @@ ZTEST(net_socket_quic, test_470_connection_statistics_track_traffic)
 	zassert_true(closed_server->stats.valid_rx > 0U, "Closed server valid_rx missing");
 	assert_quic_stats_no_errors(&closed_server->stats, "closed server");
 #endif
+}
+
+static struct quic_endpoint *quic_test_sock_endpoint(int sock)
+{
+	struct quic_context *ctx;
+	struct quic_endpoint *ep;
+
+	ctx = quic_get_context(sock);
+	zassert_not_null(ctx, "Failed to get QUIC context for socket %d", sock);
+	ep = SYS_SLIST_PEEK_HEAD_CONTAINER(&ctx->endpoints, ep, node);
+	zassert_not_null(ep, "Failed to get QUIC endpoint for socket %d", sock);
+
+	return ep;
+}
+
+static void quic_test_echo_round(int stream_sock, const uint8_t *tx, size_t tx_len,
+				 uint8_t *rx, size_t rx_size)
+{
+	struct zsock_pollfd pfd = {
+		.fd = stream_sock,
+		.events = ZSOCK_POLLIN,
+	};
+	size_t rcvd = 0;
+	int ret;
+
+	ret = quic_test_send_all(stream_sock, tx, tx_len);
+	zassert_ok(ret, "Failed to send data (%d)", ret);
+
+	while (rcvd < tx_len) {
+		pfd.revents = 0;
+
+		ret = zsock_poll(&pfd, 1, POLL_TIMEOUT_MS);
+		zassert_true(ret > 0, "Poll failed or timed out (%d)",
+			     ret < 0 ? -errno : 0);
+
+		ret = zsock_recv(stream_sock, rx + rcvd, rx_size - rcvd, 0);
+		zassert_true(ret > 0, "Failed to receive data (%d)", -errno);
+		rcvd += ret;
+	}
+
+	zassert_equal(rcvd, tx_len, "Echo length mismatch");
+	zassert_mem_equal(tx, rx, tx_len, "Echo payload mismatch");
+}
+
+/* Test 471: RFC 9001 Section 6 key update. The client initiates an update,
+ * data still flows in both directions afterwards, the server follows to the
+ * new phase, and repeated updates keep working.
+ */
+ZTEST(net_socket_quic, test_471_key_update_round_trips)
+{
+	struct net_sockaddr_storage server_addr;
+	struct net_sockaddr_storage client_addr;
+	sec_tag_t server_sec_tags[] = {
+		SERVER_CERTIFICATE_TAG,
+	};
+	sec_tag_t client_sec_tags[] = {
+		CA_CERTIFICATE_TAG,
+	};
+	static const char * const alpn_list[] = {
+		"test-quic",
+		NULL
+	};
+	static uint8_t tx_buf[] = "Hello across a key update!";
+	static uint8_t rx_buf[64];
+	struct quic_endpoint *client_ep;
+	struct quic_endpoint *server_ep;
+	int server_sock, client_sock, client_stream_sock, server_stream_sock;
+	int server_connected_sock;
+	k_tid_t tid;
+	int ret;
+
+	static K_THREAD_STACK_DEFINE(server_ku_thread_stack, STACK_SIZE);
+	static struct k_thread server_ku_thread_data;
+	static struct config server_ku_data;
+
+	ret = loopback_set_packet_drop_ratio(0.0);
+	zassert_ok(ret, "Failed to set packet drop ratio (%d)", ret);
+
+	ret = k_sem_init(&server_ku_data.sem, 0, 1);
+	zassert_ok(ret, "Failed to initialize semaphore (%d)", ret);
+
+	ret = net_ipaddr_parse(LOCAL_ADDR_IPV4_STR4, strlen(LOCAL_ADDR_IPV4_STR4),
+			       (struct net_sockaddr *)&server_addr);
+	zassert_true(ret, "Failed to parse server IP address");
+
+	ret = net_ipaddr_parse(REMOTE_ADDR_IPV4_STR4, strlen(REMOTE_ADDR_IPV4_STR4),
+			       (struct net_sockaddr *)&client_addr);
+	zassert_true(ret, "Failed to parse client IP address");
+
+	prepare_quic_socket(&server_sock, NULL,
+			    (const struct net_sockaddr *)&server_addr);
+	prepare_quic_socket(&client_sock,
+			    (const struct net_sockaddr *)&server_addr,
+			    (const struct net_sockaddr *)&client_addr);
+
+	zassert_true(server_sock >= 0, "Failed to create server socket");
+	zassert_true(client_sock >= 0, "Failed to create client socket");
+
+	setup_quic_certs(server_sock, server_sec_tags, ARRAY_SIZE(server_sec_tags));
+	setup_alpn(server_sock, alpn_list, ARRAY_SIZE(alpn_list));
+
+	server_ku_data.sock = server_sock;
+	server_ku_data.counter = 1;
+	server_ku_data.error = 0;
+	server_ku_data.connected_sock = -1;
+	server_ku_data.stream_recv_sock = -1;
+	server_ku_data.accept_delay_ms = 0;
+	server_ku_data.test_done = false;
+
+	tid = k_thread_create(&server_ku_thread_data, server_ku_thread_stack,
+			      K_THREAD_STACK_SIZEOF(server_ku_thread_stack),
+			      server_thread, &server_ku_data, NULL, NULL,
+			      K_PRIO_PREEMPT(1), 0, K_FOREVER);
+
+	if (IS_ENABLED(CONFIG_THREAD_NAME)) {
+		k_thread_name_set(&server_ku_thread_data, "quic_srv_ku");
+	}
+
+	k_thread_start(tid);
+
+	ret = k_sem_take(&server_ku_data.sem, K_FOREVER);
+	zassert_ok(ret, "Failed to take semaphore (%d)", ret);
+
+	setup_quic_certs(client_sock, client_sec_tags, ARRAY_SIZE(client_sec_tags));
+	setup_alpn(client_sock, alpn_list, ARRAY_SIZE(alpn_list));
+
+	client_stream_sock = quic_stream_open(client_sock, QUIC_STREAM_CLIENT,
+					      QUIC_STREAM_BIDIRECTIONAL, 0);
+	zassert_true(client_stream_sock >= 0, "Failed to open client stream (%d)",
+		     client_stream_sock);
+
+	/* Generation 0 exchange, both phases 0 */
+	quic_test_echo_round(client_stream_sock, tx_buf, sizeof(tx_buf),
+			     rx_buf, sizeof(rx_buf));
+
+	client_ep = quic_test_sock_endpoint(client_sock);
+	zassert_true(client_ep->crypto.ku.initialized,
+		     "Key update state not initialized after handshake");
+	zassert_equal(client_ep->crypto.ku.tx_phase, 0U, "Unexpected initial TX phase");
+	zassert_equal(client_ep->crypto.ku.rx_phase, 0U, "Unexpected initial RX phase");
+
+	for (int round = 1; round <= 3; round++) {
+		uint8_t expected_phase = round & 1;
+
+		/* Let in-flight acknowledgements drain so the RX thread is
+		 * not sending with the TX key the update replaces.
+		 */
+		k_msleep(50);
+
+		ret = quic_endpoint_initiate_key_update(client_ep);
+		zassert_ok(ret, "Failed to initiate key update %d (%d)", round, ret);
+		zassert_equal(client_ep->crypto.ku.tx_phase, expected_phase,
+			      "TX phase did not flip on update %d", round);
+
+		/* RFC 9001 Section 6.1: no new update until the peer caught
+		 * up with this one.
+		 */
+		ret = quic_endpoint_initiate_key_update(client_ep);
+		zassert_equal(ret, -EBUSY,
+			      "Second initiate before completion returned %d", ret);
+
+		quic_test_echo_round(client_stream_sock, tx_buf, sizeof(tx_buf),
+				     rx_buf, sizeof(rx_buf));
+
+		/* The echo came back protected with the server's updated
+		 * keys, so receiving it means our RX side followed.
+		 */
+		zassert_equal(client_ep->crypto.ku.rx_phase, expected_phase,
+			      "RX phase did not follow on update %d", round);
+	}
+
+	server_ku_data.test_done = true;
+
+	ret = zsock_close(client_stream_sock);
+	zassert_equal(ret, 0, "Failed to close client stream (%d)", ret);
+
+	ret = k_thread_join(&server_ku_thread_data, K_MSEC(500));
+	zassert_equal(ret, 0, "Cannot join thread (%d)", ret);
+
+	zassert_equal(server_ku_data.error, 0, "Server thread reported error (%d)",
+		      server_ku_data.error);
+
+	server_connected_sock = server_ku_data.connected_sock;
+	zassert_true(server_connected_sock >= 0, "Invalid connected socket (%d)",
+		     server_connected_sock);
+
+	/* The server followed the client through every update */
+	server_ep = quic_test_sock_endpoint(server_connected_sock);
+	zassert_equal(server_ep->crypto.ku.tx_phase, 1U,
+		      "Server TX phase did not follow the updates");
+	zassert_equal(server_ep->crypto.ku.rx_phase, 1U,
+		      "Server RX phase did not follow the updates");
+
+	server_stream_sock = server_ku_data.stream_recv_sock;
+	zassert_true(server_stream_sock >= 0, "Invalid server stream socket (%d)",
+		     server_stream_sock);
+
+	ret = quic_stream_close(server_stream_sock);
+	zassert_equal(ret, 0, "Failed to close server stream %d (%d)",
+		      server_stream_sock, ret);
+
+	ret = quic_connection_close(server_connected_sock);
+	zassert_equal(ret, 0, "Failed to close server connection %d (%d)",
+		      server_connected_sock, ret);
+
+	ret = quic_connection_close(client_sock);
+	zassert_equal(ret, 0, "Failed to close client connection (%d)", ret);
+
+	ret = quic_connection_close(server_sock);
+	zassert_equal(ret, 0, "Failed to close server connection (%d)", ret);
+}
+
+/* Test 472: a key update cannot start before the handshake has produced
+ * application keys.
+ */
+ZTEST(net_socket_quic, test_472_key_update_requires_application_keys)
+{
+	struct quic_endpoint *ep;
+	int ret, sock;
+
+	sock = quic_connection_open((struct net_sockaddr *)&remote_addr_ipv4,
+				    (struct net_sockaddr *)&local_addr_ipv4);
+	zassert_true(sock >= 0, "Failed to open QUIC connection (%d)", sock);
+
+	ep = quic_test_sock_endpoint(sock);
+
+	ret = quic_endpoint_initiate_key_update(ep);
+	zassert_equal(ret, -ENOTCONN,
+		      "Key update before handshake returned %d", ret);
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Failed to close connection (%d)", ret);
+}
+
+/* Give the endpoint 1-RTT keys and key update state derived from a known
+ * secret, as the TLS secret callback would after a real handshake.
+ */
+static void quic_test_setup_app_keys(struct quic_endpoint *ep,
+				     const uint8_t *secret, size_t secret_len)
+{
+	struct quic_key_update *ku = &ep->crypto.ku;
+
+	memset(ep, 0, sizeof(*ep));
+
+	/* Model an endpoint whose handshake is confirmed: quic_ku_advance_tx()
+	 * takes send_lock, and the receive path only rotates keys once the
+	 * handshake is confirmed.
+	 */
+	k_mutex_init(&ep->send_lock);
+	ep->handshake_confirmed = true;
+
+	zassert_true(quic_setup_ciphers_ex(&ep->crypto.application.rx,
+					   PSA_ALG_SHA_256,
+					   QUIC_CIPHER_AES_128_GCM,
+					   secret, secret_len),
+		     "Failed to set up RX ciphers");
+	zassert_true(quic_setup_ciphers_ex(&ep->crypto.application.tx,
+					   PSA_ALG_SHA_256,
+					   QUIC_CIPHER_AES_128_GCM,
+					   secret, secret_len),
+		     "Failed to set up TX ciphers");
+	ep->crypto.application.initialized = true;
+
+	memcpy(ku->rx_secret, secret, secret_len);
+	memcpy(ku->tx_secret, secret, secret_len);
+	ku->secret_len = secret_len;
+	ku->hash_alg = PSA_ALG_SHA_256;
+	ku->cipher_algo = QUIC_CIPHER_AES_128_GCM;
+	ku->rx_phase_first_pn = UINT64_MAX;
+	ku->initialized = true;
+}
+
+/* Build a protected 1-RTT packet the way a peer would: payload protection
+ * from the given generation's keys, header protection always from the
+ * original one (the HP key never rotates, RFC 9001 Section 6).
+ */
+static size_t quic_test_build_1rtt_packet(struct quic_pp_cipher *pp,
+					  struct quic_hp_cipher *hp,
+					  uint64_t pn, bool phase,
+					  const uint8_t *payload, size_t payload_len,
+					  uint8_t *out, size_t out_size)
+{
+	const size_t pn_offset = 1;
+	const size_t pn_len = 2;
+	size_t header_len = pn_offset + pn_len;
+	size_t ct_len = 0;
+	int ret;
+
+	out[0] = 0x40 | (phase ? QUIC_SHORT_KEY_PHASE_MASK : 0) | (pn_len - 1);
+	out[1] = (pn >> 8) & 0xFF;
+	out[2] = pn & 0xFF;
+
+	ret = quic_encrypt_payload(pp, pn, out, header_len,
+				   payload, payload_len,
+				   &out[header_len], out_size - header_len,
+				   &ct_len);
+	zassert_ok(ret, "Failed to encrypt payload (%d)", ret);
+
+	ret = quic_encrypt_header(out, header_len + ct_len, pn_offset, pn_len,
+				  hp->key_id, hp->cipher_algo);
+	zassert_ok(ret, "Failed to protect header (%d)", ret);
+
+	return header_len + ct_len;
+}
+
+static void quic_test_destroy_ciphers(struct quic_ciphers *ciphers)
+{
+	if (ciphers->hp.initialized) {
+		psa_destroy_key(ciphers->hp.key_id);
+		ciphers->hp.initialized = false;
+	}
+
+	if (ciphers->pp.initialized) {
+		psa_destroy_key(ciphers->pp.key_id);
+		ciphers->pp.initialized = false;
+	}
+}
+
+/* Test 473: after a peer-initiated key update commits, a reordered packet
+ * from before the update still decrypts with the retained
+ * previous-generation keys and does not disturb the new phase.
+ */
+ZTEST(net_socket_quic, test_473_key_update_keeps_previous_generation_keys)
+{
+	static const uint8_t secret[32] = {
+		0x3a, 0x5c, 0x11, 0xe9, 0x27, 0x80, 0x4d, 0xb2,
+		0x66, 0x0f, 0xc4, 0x39, 0x9d, 0x71, 0x28, 0x5e,
+		0xaa, 0x13, 0xf6, 0x42, 0x8b, 0xd0, 0x37, 0x6c,
+		0x91, 0x2e, 0x58, 0xc7, 0x04, 0xbf, 0x6a, 0xd5,
+	};
+	static const uint8_t msg0[16] = "generation zero";
+	static const uint8_t msg1[16] = "generation one.";
+	struct quic_endpoint *ep = &test_ep_a;
+	struct quic_ciphers peer_gen0 = { 0 };
+	struct quic_ciphers peer_gen1 = { 0 };
+	struct quic_decrypted_packet result;
+	uint8_t s1[QUIC_HASH_MAX_LEN];
+	uint8_t packet[128];
+	uint8_t plaintext[128];
+	size_t len;
+	int ret;
+
+	quic_test_setup_app_keys(ep, secret, sizeof(secret));
+
+	zassert_true(quic_setup_ciphers_ex(&peer_gen0, PSA_ALG_SHA_256,
+					   QUIC_CIPHER_AES_128_GCM,
+					   secret, sizeof(secret)),
+		     "Failed to set up peer generation 0 ciphers");
+
+	ret = quic_ku_next_secret(&ep->crypto.ku, secret, s1);
+	zassert_ok(ret, "Failed to derive the next-generation secret (%d)", ret);
+
+	zassert_true(quic_setup_ciphers_ex(&peer_gen1, PSA_ALG_SHA_256,
+					   QUIC_CIPHER_AES_128_GCM,
+					   s1, sizeof(secret)),
+		     "Failed to set up peer generation 1 ciphers");
+
+	/* Plain generation 0 packet */
+	len = quic_test_build_1rtt_packet(&peer_gen0.pp, &peer_gen0.hp, 1, false,
+					  msg0, sizeof(msg0),
+					  packet, sizeof(packet));
+	ret = quic_decrypt_packet(ep, packet, len, 1, QUIC_PACKET_TYPE_1RTT,
+				  plaintext, sizeof(plaintext), &result);
+	zassert_ok(ret, "Failed to decrypt generation 0 packet (%d)", ret);
+	zassert_mem_equal(result.payload, msg0, sizeof(msg0),
+			  "Generation 0 payload mismatch");
+
+	/* The peer initiates a key update: flipped phase bit, generation 1
+	 * payload keys, unchanged header protection.
+	 */
+	len = quic_test_build_1rtt_packet(&peer_gen1.pp, &peer_gen0.hp, 5, true,
+					  msg1, sizeof(msg1),
+					  packet, sizeof(packet));
+	ret = quic_decrypt_packet(ep, packet, len, 1, QUIC_PACKET_TYPE_1RTT,
+				  plaintext, sizeof(plaintext), &result);
+	zassert_ok(ret, "Failed to decrypt generation 1 packet (%d)", ret);
+	zassert_mem_equal(result.payload, msg1, sizeof(msg1),
+			  "Generation 1 payload mismatch");
+	zassert_equal(ep->crypto.ku.rx_phase, 1U, "RX phase did not advance");
+	zassert_equal(ep->crypto.ku.tx_phase, 1U, "TX keys did not follow the peer");
+	zassert_equal(ep->crypto.ku.rx_phase_first_pn, 5U,
+		      "Wrong first packet number for the new phase");
+	zassert_true(ep->crypto.ku.prev_rx_pp.initialized,
+		     "Previous-generation keys were not kept");
+
+	/* A generation 0 packet reordered to after the update */
+	len = quic_test_build_1rtt_packet(&peer_gen0.pp, &peer_gen0.hp, 2, false,
+					  msg0, sizeof(msg0),
+					  packet, sizeof(packet));
+	ret = quic_decrypt_packet(ep, packet, len, 1, QUIC_PACKET_TYPE_1RTT,
+				  plaintext, sizeof(plaintext), &result);
+	zassert_ok(ret, "Failed to decrypt reordered previous-generation packet (%d)",
+		   ret);
+	zassert_mem_equal(result.payload, msg0, sizeof(msg0),
+			  "Previous-generation payload mismatch");
+	zassert_equal(ep->crypto.ku.rx_phase, 1U,
+		      "A reordered old packet must not change the phase");
+	zassert_equal(ep->crypto.ku.rx_phase_first_pn, 5U,
+		      "A reordered old packet must not move the phase boundary");
+
+	quic_test_destroy_ciphers(&peer_gen0);
+	quic_test_destroy_ciphers(&peer_gen1);
+	quic_crypto_context_destroy(&ep->crypto.application);
+	quic_key_update_destroy(&ep->crypto.ku);
+}
+
+/* Test 474: a forged key phase flip fails the trial decrypt and leaves the
+ * whole key update state untouched, while the derived candidate keys are
+ * retained (RFC 9001 Section 6.3) and used when the real update arrives.
+ */
+ZTEST(net_socket_quic, test_474_forged_key_phase_flip_leaves_state_untouched)
+{
+	static const uint8_t secret[32] = {
+		0xd5, 0x6a, 0xbf, 0x04, 0xc7, 0x58, 0x2e, 0x91,
+		0x6c, 0x37, 0xd0, 0x8b, 0x42, 0xf6, 0x13, 0xaa,
+		0x5e, 0x28, 0x71, 0x9d, 0x39, 0xc4, 0x0f, 0x66,
+		0xb2, 0x4d, 0x80, 0x27, 0xe9, 0x11, 0x5c, 0x3a,
+	};
+	static const uint8_t msg0[16] = "generation zero";
+	static const uint8_t msg1[16] = "generation one.";
+	struct quic_endpoint *ep = &test_ep_a;
+	struct quic_ciphers peer_gen0 = { 0 };
+	struct quic_ciphers peer_gen1 = { 0 };
+	struct quic_decrypted_packet result;
+	uint8_t rx_secret_snapshot[QUIC_HASH_MAX_LEN];
+	uint8_t s1[QUIC_HASH_MAX_LEN];
+	uint8_t packet[128];
+	uint8_t plaintext[128];
+	size_t len;
+	int ret;
+
+	quic_test_setup_app_keys(ep, secret, sizeof(secret));
+
+	zassert_true(quic_setup_ciphers_ex(&peer_gen0, PSA_ALG_SHA_256,
+					   QUIC_CIPHER_AES_128_GCM,
+					   secret, sizeof(secret)),
+		     "Failed to set up peer generation 0 ciphers");
+
+	ret = quic_ku_next_secret(&ep->crypto.ku, secret, s1);
+	zassert_ok(ret, "Failed to derive the next-generation secret (%d)", ret);
+
+	zassert_true(quic_setup_ciphers_ex(&peer_gen1, PSA_ALG_SHA_256,
+					   QUIC_CIPHER_AES_128_GCM,
+					   s1, sizeof(secret)),
+		     "Failed to set up peer generation 1 ciphers");
+
+	len = quic_test_build_1rtt_packet(&peer_gen0.pp, &peer_gen0.hp, 1, false,
+					  msg0, sizeof(msg0),
+					  packet, sizeof(packet));
+	ret = quic_decrypt_packet(ep, packet, len, 1, QUIC_PACKET_TYPE_1RTT,
+				  plaintext, sizeof(plaintext), &result);
+	zassert_ok(ret, "Failed to decrypt generation 0 packet (%d)", ret);
+
+	memcpy(rx_secret_snapshot, ep->crypto.ku.rx_secret,
+	       sizeof(rx_secret_snapshot));
+
+	/* Forged flip: the phase bit is set but the payload is still
+	 * protected with generation 0 keys, so the trial decrypt with the
+	 * generation 1 keys must fail.
+	 */
+	len = quic_test_build_1rtt_packet(&peer_gen0.pp, &peer_gen0.hp, 6, true,
+					  msg0, sizeof(msg0),
+					  packet, sizeof(packet));
+	ret = quic_decrypt_packet(ep, packet, len, 1, QUIC_PACKET_TYPE_1RTT,
+				  plaintext, sizeof(plaintext), &result);
+	zassert_equal(ret, -EBADMSG, "Forged phase flip must fail AEAD (%d)", ret);
+	zassert_equal(ep->crypto.ku.rx_phase, 0U,
+		      "A failed trial must not change the RX phase");
+	zassert_equal(ep->crypto.ku.tx_phase, 0U,
+		      "A failed trial must not change the TX phase");
+	zassert_false(ep->crypto.ku.prev_rx_pp.initialized,
+		      "A failed trial must not shift the generations");
+	zassert_true(ep->crypto.ku.next_rx_pp.initialized,
+		     "The derived candidate keys should be retained");
+	zassert_mem_equal(ep->crypto.ku.rx_secret, rx_secret_snapshot,
+			  sizeof(rx_secret_snapshot),
+			  "A failed trial must not advance the RX secret");
+
+	/* The real update commits with the retained candidate keys */
+	len = quic_test_build_1rtt_packet(&peer_gen1.pp, &peer_gen0.hp, 6, true,
+					  msg1, sizeof(msg1),
+					  packet, sizeof(packet));
+	ret = quic_decrypt_packet(ep, packet, len, 1, QUIC_PACKET_TYPE_1RTT,
+				  plaintext, sizeof(plaintext), &result);
+	zassert_ok(ret, "Failed to decrypt the real generation 1 packet (%d)", ret);
+	zassert_mem_equal(result.payload, msg1, sizeof(msg1),
+			  "Generation 1 payload mismatch");
+	zassert_equal(ep->crypto.ku.rx_phase, 1U, "RX phase did not advance");
+	zassert_false(ep->crypto.ku.next_rx_pp.initialized,
+		      "The candidate keys must be consumed on commit");
+
+	quic_test_destroy_ciphers(&peer_gen0);
+	quic_test_destroy_ciphers(&peer_gen1);
+	quic_crypto_context_destroy(&ep->crypto.application);
+	quic_key_update_destroy(&ep->crypto.ku);
+}
+
+/* Test 475: a peer must not initiate a key update before the handshake is
+ * confirmed (RFC 9001 Section 6.1). A phase flip received while the handshake
+ * is not yet confirmed is rejected without rotating either the receive or the
+ * send keys, so the connection can be closed with KEY_UPDATE_ERROR.
+ */
+ZTEST(net_socket_quic, test_475_key_update_before_handshake_confirmed_is_rejected)
+{
+	static const uint8_t secret[32] = {
+		0x27, 0x6b, 0xd4, 0x0a, 0x8f, 0x13, 0xc9, 0x52,
+		0xe0, 0x7d, 0x31, 0xaa, 0x64, 0xb8, 0x1f, 0x46,
+		0x9c, 0x02, 0xf5, 0x7e, 0x38, 0xd1, 0x6a, 0x23,
+		0xbc, 0x49, 0x85, 0x0e, 0x71, 0xa6, 0x5d, 0xf2,
+	};
+	static const uint8_t msg[16] = "premature updte";
+	struct quic_endpoint *ep = &test_ep_a;
+	struct quic_ciphers peer_gen0 = { 0 };
+	struct quic_ciphers peer_gen1 = { 0 };
+	struct quic_decrypted_packet result;
+	uint8_t s1[QUIC_HASH_MAX_LEN];
+	uint8_t packet[128];
+	uint8_t plaintext[128];
+	uint8_t rx_phase_before;
+	uint8_t tx_phase_before;
+	size_t len;
+	int ret;
+
+	quic_test_setup_app_keys(ep, secret, sizeof(secret));
+
+	/* Model a connection whose handshake is not yet confirmed. */
+	ep->handshake_confirmed = false;
+	rx_phase_before = ep->crypto.ku.rx_phase;
+	tx_phase_before = ep->crypto.ku.tx_phase;
+
+	/* Header protection never rotates; payload protection uses the next
+	 * generation, and the key phase bit is flipped: a key update.
+	 */
+	zassert_true(quic_setup_ciphers_ex(&peer_gen0, PSA_ALG_SHA_256,
+					   QUIC_CIPHER_AES_128_GCM,
+					   secret, sizeof(secret)),
+		     "Failed to set up peer generation 0 ciphers");
+
+	ret = quic_ku_next_secret(&ep->crypto.ku, secret, s1);
+	zassert_ok(ret, "Failed to derive the next-generation secret (%d)", ret);
+
+	zassert_true(quic_setup_ciphers_ex(&peer_gen1, PSA_ALG_SHA_256,
+					   QUIC_CIPHER_AES_128_GCM,
+					   s1, sizeof(secret)),
+		     "Failed to set up peer generation 1 ciphers");
+
+	len = quic_test_build_1rtt_packet(&peer_gen1.pp, &peer_gen0.hp, 1, true,
+					  msg, sizeof(msg), packet, sizeof(packet));
+
+	ret = quic_decrypt_packet(ep, packet, len, 1, QUIC_PACKET_TYPE_1RTT,
+				  plaintext, sizeof(plaintext), &result);
+	zassert_equal(ret, -EPROTO,
+		      "A pre-confirmation key update must be rejected (%d)", ret);
+	zassert_equal(ep->crypto.ku.rx_phase, rx_phase_before,
+		      "The RX phase must not rotate before handshake confirmation");
+	zassert_equal(ep->crypto.ku.tx_phase, tx_phase_before,
+		      "The TX phase must not advance before handshake confirmation");
+	zassert_false(ep->crypto.ku.next_rx_pp.initialized,
+		      "No candidate keys should be committed for a rejected update");
+
+	quic_test_destroy_ciphers(&peer_gen0);
+	quic_test_destroy_ciphers(&peer_gen1);
+	quic_crypto_context_destroy(&ep->crypto.application);
+	quic_key_update_destroy(&ep->crypto.ku);
+}
+
+ZTEST(net_socket_quic, test_480_retry_token_round_trip)
+{
+	static const uint8_t orig_dcid[] = {
+		0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x11, 0x22,
+	};
+	struct net_sockaddr_in addr = {
+		.sin_family = NET_AF_INET,
+		.sin_port = net_htons(4444),
+	};
+	struct net_sockaddr_in other_addr = {
+		.sin_family = NET_AF_INET,
+		.sin_port = net_htons(4445),
+	};
+	struct quic_token_validation validation;
+	uint8_t token[CONFIG_QUIC_TOKEN_MAX_LEN];
+	size_t token_len;
+	int ret;
+
+	ret = net_addr_pton(NET_AF_INET, REMOTE_ADDR_IPV4, &addr.sin_addr);
+	zassert_equal(ret, 0, "Failed to parse token address (%d)", ret);
+
+	ret = net_addr_pton(NET_AF_INET, LOCAL_ADDR_IPV4, &other_addr.sin_addr);
+	zassert_equal(ret, 0, "Failed to parse alternate token address (%d)", ret);
+
+	ret = quic_build_address_token(QUIC_TOKEN_RETRY,
+				       (struct net_sockaddr *)&addr,
+				       orig_dcid, sizeof(orig_dcid),
+				       token, sizeof(token), &token_len);
+	zassert_ok(ret, "Failed to build Retry token (%d)", ret);
+
+	ret = quic_validate_address_token((struct net_sockaddr *)&addr,
+					  token, token_len, &validation);
+	zassert_ok(ret, "Failed to validate Retry token (%d)", ret);
+	zassert_equal(validation.type, QUIC_TOKEN_RETRY, "Unexpected token type %d",
+		      validation.type);
+	zassert_equal(validation.orig_dcid_len, sizeof(orig_dcid),
+		      "Unexpected original DCID len %u", validation.orig_dcid_len);
+	zassert_mem_equal(validation.orig_dcid, orig_dcid, sizeof(orig_dcid),
+			  "Original DCID mismatch");
+
+	ret = quic_validate_address_token((struct net_sockaddr *)&other_addr,
+					  token, token_len, &validation);
+	zassert_equal(ret, -EADDRNOTAVAIL,
+		      "Token must be bound to client address (%d)", ret);
+}
+
+ZTEST(net_socket_quic, test_485_streams_blocked_does_not_inflate_the_limit)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	/* Repeated STREAMS_BLOCKED (bidi) frames claiming a huge blocked
+	 * limit. Each is two bytes: frame type plus a one byte varint.
+	 */
+	uint8_t payload[16];
+	uint64_t limit_after_first;
+	bool ack_only = false;
+	int ret;
+
+	for (size_t i = 0; i < sizeof(payload); i += 2) {
+		payload[i] = QUIC_FRAME_TYPE_STREAMS_BLOCKED_BIDI;
+		payload[i + 1] = 0x3f; /* varint 63 */
+	}
+
+	ep->rx_sl.max_bidi = 0;
+	ep->rx_sl.open_bidi = 0;
+	ep->rx_sl.total_bidi = 0;
+
+	ret = handle_crypto_level_packet(ep, QUIC_SECRET_LEVEL_APPLICATION,
+					 payload, 2, 2, &ack_only);
+	zassert_true(ret >= 0, "Payload handling failed (%d)", ret);
+
+	limit_after_first = ep->rx_sl.max_bidi;
+	zassert_equal(limit_after_first, CONFIG_QUIC_MAX_STREAMS_BIDI,
+		      "First frame should open the whole pool, got %" PRIu64,
+		      limit_after_first);
+
+	/* The peer has neither opened nor closed anything, so further frames
+	 * must not raise the limit any further.
+	 */
+	ret = handle_crypto_level_packet(ep, QUIC_SECRET_LEVEL_APPLICATION,
+					 payload, sizeof(payload),
+					 sizeof(payload), &ack_only);
+	zassert_true(ret >= 0, "Payload handling failed (%d)", ret);
+
+	zassert_equal(ep->rx_sl.max_bidi, limit_after_first,
+		      "Stream limit grew from %" PRIu64 " to %" PRIu64
+		      " without any stream being opened or closed",
+		      limit_after_first, ep->rx_sl.max_bidi);
+}
+
+ZTEST(net_socket_quic, test_486_replies_per_payload_are_capped)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	/* A payload packed with DATA_BLOCKED frames. Each one is two bytes and
+	 * would otherwise be answered with a MAX_DATA packet of its own.
+	 */
+	uint8_t payload[128];
+	bool ack_only = false;
+	int ret;
+
+	for (size_t i = 0; i < sizeof(payload); i += 2) {
+		payload[i] = QUIC_FRAME_TYPE_DATA_BLOCKED;
+		payload[i + 1] = 0x00;
+	}
+
+	/* Advertise a window above the blocked limit so every frame would
+	 * otherwise trigger a reply.
+	 */
+	ep->rx_fc.max_data = 1000;
+
+	quic_test_reply_budget_spent = 0;
+
+	ret = handle_crypto_level_packet(ep, QUIC_SECRET_LEVEL_APPLICATION,
+					 payload, sizeof(payload),
+					 sizeof(payload), &ack_only);
+	zassert_true(ret >= 0, "Payload handling failed (%d)", ret);
+
+	zassert_equal(quic_test_reply_budget_spent, CONFIG_QUIC_MAX_REPLIES_PER_PAYLOAD,
+		      "Expected replies to stop at %d, got %u",
+		      CONFIG_QUIC_MAX_REPLIES_PER_PAYLOAD, quic_test_reply_budget_spent);
+	zassert_true(sizeof(payload) / 2 > CONFIG_QUIC_MAX_REPLIES_PER_PAYLOAD,
+		     "Test payload must carry more frames than the budget allows");
+}
+
+ZTEST(net_socket_quic, test_498_nothing_is_sent_at_a_discarded_level)
+{
+	static const uint8_t ping[] = { QUIC_FRAME_TYPE_PING };
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	int ret;
+
+	/* Without keys a send fails, in the way the callers rely on: the
+	 * Initial level reports an error, the Handshake level asks to be
+	 * tried again once its keys are there.
+	 */
+	ret = quic_send_packet(ep, QUIC_SECRET_LEVEL_INITIAL, ping, sizeof(ping));
+	zassert_equal(ret, -EINVAL, "Unexpected result without Initial keys (%d)", ret);
+
+	ret = quic_send_packet(ep, QUIC_SECRET_LEVEL_HANDSHAKE, ping, sizeof(ping));
+	zassert_equal(ret, -EAGAIN, "Unexpected result without Handshake keys (%d)", ret);
+
+	/* Once the keys of a level are discarded there is nothing to wait
+	 * for and nothing wrong either: the send is dropped quietly.
+	 */
+	quic_endpoint_discard_keys(ep, QUIC_SECRET_LEVEL_INITIAL);
+	ret = quic_send_packet(ep, QUIC_SECRET_LEVEL_INITIAL, ping, sizeof(ping));
+	zassert_ok(ret, "Send at the discarded Initial level was not ignored (%d)", ret);
+
+	quic_endpoint_discard_keys(ep, QUIC_SECRET_LEVEL_HANDSHAKE);
+	ret = quic_send_packet(ep, QUIC_SECRET_LEVEL_HANDSHAKE, ping, sizeof(ping));
+	zassert_ok(ret, "Send at the discarded Handshake level was not ignored (%d)", ret);
+
+	k_work_cancel_delayable(&ep->recovery.pto_work);
+}
+
+static int packets_in_flight(struct quic_endpoint *ep)
+{
+	int count = 0;
+
+	ARRAY_FOR_EACH(ep->recovery.sent_pkts, space) {
+		for (int i = 0; i < CONFIG_QUIC_SENT_PKT_HISTORY_SIZE; i++) {
+			if (ep->recovery.sent_pkts[space][i].in_flight) {
+				count++;
+			}
+		}
+	}
+
+	return count;
+}
+
+ZTEST(net_socket_quic, test_499_recovery_state_goes_with_the_keys)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+
+	/* Two Initial packets, one Handshake packet and one 1-RTT packet
+	 * are in flight.
+	 */
+	quic_recovery_on_packet_sent(ep, QUIC_SECRET_LEVEL_INITIAL, 0, 1200, true, false, 0);
+	quic_recovery_on_packet_sent(ep, QUIC_SECRET_LEVEL_INITIAL, 1, 1200, true, false, 0);
+	quic_recovery_on_packet_sent(ep, QUIC_SECRET_LEVEL_HANDSHAKE, 0, 300, true, false, 0);
+	quic_recovery_on_packet_sent(ep, QUIC_SECRET_LEVEL_APPLICATION, 0, 100, true, false, 0);
+
+	zassert_equal(ep->recovery.bytes_in_flight, 2800, "Unexpected bytes in flight %" PRIu64,
+		      ep->recovery.bytes_in_flight);
+	zassert_equal(packets_in_flight(ep), 4, "Unexpected packets in flight");
+
+	/* Packets sent with discarded keys can never be acknowledged, so
+	 * they must not be counted or tracked any longer.
+	 */
+	quic_endpoint_discard_keys(ep, QUIC_SECRET_LEVEL_INITIAL);
+
+	zassert_true(ep->crypto.initial.discarded, "Initial keys were not discarded");
+	zassert_false(ep->crypto.handshake.discarded, "Handshake keys were discarded too");
+	zassert_equal(ep->recovery.bytes_in_flight, 400,
+		      "Initial packets still count as in flight (%" PRIu64 ")",
+		      ep->recovery.bytes_in_flight);
+	zassert_equal(packets_in_flight(ep), 2, "Initial packets are still tracked");
+
+	quic_endpoint_discard_keys(ep, QUIC_SECRET_LEVEL_HANDSHAKE);
+
+	zassert_true(ep->crypto.handshake.discarded, "Handshake keys were not discarded");
+	zassert_equal(ep->recovery.bytes_in_flight, 100,
+		      "Handshake packets still count as in flight (%" PRIu64 ")",
+		      ep->recovery.bytes_in_flight);
+	zassert_equal(packets_in_flight(ep), 1, "Handshake packets are still tracked");
+
+	k_work_cancel_delayable(&ep->recovery.pto_work);
+}
+
+/* Put a bare stream on the stream list of a context, as a stream that a
+ * peer opened on the given endpoint.
+ */
+static void link_test_stream(struct quic_stream *stream, struct quic_context *ctx,
+			     struct quic_endpoint *ep, uint64_t stream_id)
+{
+	memset(stream, 0, sizeof(*stream));
+
+	stream->id = stream_id;
+	stream->ep = ep;
+	stream->conn = ctx;
+
+	k_mutex_init(&stream->cond.data_available);
+	k_condvar_init(&stream->cond.recv);
+	k_poll_signal_init(&stream->recv.signal);
+
+	sys_slist_append(&ctx->streams, &stream->node);
+}
+
+static void unlink_test_stream(struct quic_stream *stream, struct quic_context *ctx)
+{
+	(void)sys_slist_find_and_remove(&ctx->streams, &stream->node);
+}
+
+/* Open a listening QUIC socket to get a context to hang test streams on */
+static struct quic_context *open_test_listener(int *sock, const char *addr_str)
+{
+	struct net_sockaddr_storage addr;
+	struct quic_context *ctx;
+	int ret;
+
+	ret = net_ipaddr_parse(addr_str, strlen(addr_str), (struct net_sockaddr *)&addr);
+	zassert_true(ret, "Failed to parse address %s", addr_str);
+
+	prepare_quic_socket(sock, NULL, (const struct net_sockaddr *)&addr);
+
+	ctx = quic_get_context(*sock);
+	zassert_not_null(ctx, "Could not get QUIC context");
+
+	return ctx;
+}
+
+ZTEST(net_socket_quic, test_491_stream_lookup_keeps_connections_apart)
+{
+	static struct quic_stream stream_a;
+	static struct quic_stream stream_b;
+	struct quic_endpoint *ep_a = reset_test_ep(&test_ep_a);
+	struct quic_endpoint *ep_b = reset_test_ep(&test_ep_b);
+	struct quic_context *ctx;
+	int sock;
+	int ret;
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54350");
+
+	/* Two peers whose connections are not accepted yet both opened
+	 * stream 0, so both streams sit in the listening context.
+	 */
+	link_test_stream(&stream_a, ctx, ep_a, 0);
+	link_test_stream(&stream_b, ctx, ep_b, 0);
+
+	zassert_equal_ptr(quic_find_stream(ctx, ep_a, 0), &stream_a,
+			  "Wrong stream for the first peer");
+	zassert_equal_ptr(quic_find_stream(ctx, ep_b, 0), &stream_b,
+			  "Wrong stream for the second peer");
+
+	/* A peer that has no such stream must not find someone else's */
+	unlink_test_stream(&stream_b, ctx);
+	zassert_is_null(quic_find_stream(ctx, ep_b, 0),
+			"Found the stream of another peer");
+
+	unlink_test_stream(&stream_a, ctx);
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+}
+
+/* More streams than one payload may be answered for. Their IDs stay below
+ * 64 so that each fits a one byte varint.
+ */
+#define STOP_SENDING_TEST_STREAMS (CONFIG_QUIC_MAX_REPLIES_PER_PAYLOAD + 4)
+BUILD_ASSERT(STOP_SENDING_TEST_STREAMS <= 16, "Stream IDs need more than one byte");
+
+ZTEST(net_socket_quic, test_492_stop_sending_replies_are_capped)
+{
+	static struct quic_stream test_streams[STOP_SENDING_TEST_STREAMS];
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	uint8_t payload[3 * STOP_SENDING_TEST_STREAMS];
+	struct quic_context *ctx;
+	bool ack_only = false;
+	size_t pos = 0;
+	int sock;
+	int ret;
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54351");
+
+	/* One STOP_SENDING frame for each of the streams */
+	ARRAY_FOR_EACH(test_streams, i) {
+		link_test_stream(&test_streams[i], ctx, ep, 4 * i);
+
+		payload[pos++] = QUIC_FRAME_TYPE_STOP_SENDING;
+		payload[pos++] = (uint8_t)(4 * i); /* Stream ID */
+		payload[pos++] = 0x00;             /* Error code */
+	}
+
+	quic_test_reply_budget_spent = 0;
+
+	ret = handle_crypto_level_packet(ep, QUIC_SECRET_LEVEL_APPLICATION,
+					 payload, pos, pos, &ack_only);
+	zassert_true(ret >= 0, "Payload handling failed (%d)", ret);
+
+	/* Each of the streams has to be reset by the one payload that asked
+	 * for it. The peer does not repeat a frame that was acknowledged,
+	 * so none may be left for later. These first replies are bounded by
+	 * the number of streams and do not use the reply budget.
+	 */
+	ARRAY_FOR_EACH(test_streams, i) {
+		zassert_true(test_streams[i].tx_reset, "Stream %zu was not reset", i);
+	}
+
+	zassert_equal(quic_test_reply_budget_spent, 0,
+		      "First replies must not use the reply budget, used %u",
+		      quic_test_reply_budget_spent);
+
+	/* A peer that repeats the frames for streams that are reset already
+	 * is answered again, but only as far as the reply budget goes.
+	 */
+	ret = handle_crypto_level_packet(ep, QUIC_SECRET_LEVEL_APPLICATION,
+					 payload, pos, pos, &ack_only);
+	zassert_true(ret >= 0, "Payload handling failed (%d)", ret);
+
+	zassert_equal(quic_test_reply_budget_spent, CONFIG_QUIC_MAX_REPLIES_PER_PAYLOAD,
+		      "Expected repeated replies to stop at %d, got %u",
+		      CONFIG_QUIC_MAX_REPLIES_PER_PAYLOAD, quic_test_reply_budget_spent);
+
+	ARRAY_FOR_EACH(test_streams, i) {
+		unlink_test_stream(&test_streams[i], ctx);
+	}
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+}
+
+/* Hand a payload with one STOP_SENDING frame to the frame parser, with the
+ * endpoint attached to a listening context so that the parser can find the
+ * connection the stream would belong to.
+ */
+static int stop_sending_for_stream(struct quic_endpoint *ep, struct quic_context *ctx,
+				   uint8_t stream_id)
+{
+	const uint8_t payload[] = {
+		QUIC_FRAME_TYPE_STOP_SENDING,
+		stream_id,
+		0x00, /* Error code */
+	};
+	bool ack_only = false;
+	int ret;
+
+	/* The parser drops a reference when it gives up on the connection */
+	atomic_set(&ep->refcount, 2);
+	sys_slist_append(&ctx->endpoints, &ep->node);
+
+	ret = handle_crypto_level_packet(ep, QUIC_SECRET_LEVEL_APPLICATION,
+					 payload, sizeof(payload), sizeof(payload),
+					 &ack_only);
+
+	(void)sys_slist_find_and_remove(&ctx->endpoints, &ep->node);
+
+	return ret;
+}
+
+ZTEST(net_socket_quic, test_493_stop_sending_for_receive_only_stream)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	struct quic_context *ctx;
+	int sock;
+	int ret;
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54352");
+
+	/* As a server, stream 2 is a unidirectional stream of the client:
+	 * we only receive on it, so we cannot be asked to stop sending.
+	 */
+	ep->is_server = true;
+	ret = stop_sending_for_stream(ep, ctx, 2);
+	zassert_equal(ret, -EPROTO,
+		      "STOP_SENDING for a receive-only stream must close the connection (%d)",
+		      ret);
+
+	/* The same for a client and a unidirectional stream of the server */
+	ep = reset_test_ep(&test_ep_a);
+	ep->is_server = false;
+	ret = stop_sending_for_stream(ep, ctx, 3);
+	zassert_equal(ret, -EPROTO,
+		      "STOP_SENDING for a receive-only stream must close the connection (%d)",
+		      ret);
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+}
+
+ZTEST(net_socket_quic, test_494_stop_sending_for_stream_never_opened)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	struct quic_context *ctx;
+	int sock;
+	int ret;
+
+	ctx = open_test_listener(&sock, "127.0.0.1:54353");
+
+	/* As a server, streams 1 and 3 would be the first ones of our own.
+	 * None has been opened on this connection.
+	 */
+	ep->is_server = true;
+	zassert_equal(ctx->stream_id_counter, 0, "Unexpected streams on a new context");
+
+	ret = stop_sending_for_stream(ep, ctx, 1);
+	zassert_equal(ret, -EPROTO,
+		      "STOP_SENDING for a bidirectional stream that was never opened "
+		      "must close the connection (%d)", ret);
+
+	ep = reset_test_ep(&test_ep_a);
+	ep->is_server = true;
+	ret = stop_sending_for_stream(ep, ctx, 3);
+	zassert_equal(ret, -EPROTO,
+		      "STOP_SENDING for a unidirectional stream that was never opened "
+		      "must close the connection (%d)", ret);
+
+	/* Once a stream was opened, a frame for it is not an error even when
+	 * the stream is gone again: it can be late for a stream that is
+	 * closed already.
+	 */
+	ep = reset_test_ep(&test_ep_a);
+	ep->is_server = true;
+	ctx->stream_id_counter = 1;
+	ret = stop_sending_for_stream(ep, ctx, 1);
+	zassert_true(ret >= 0, "STOP_SENDING for a closed stream must be ignored (%d)", ret);
+	ctx->stream_id_counter = 0;
+
+	/* A stream of the peer that we do not know is not ours to judge
+	 * here either.
+	 */
+	ep = reset_test_ep(&test_ep_a);
+	ep->is_server = true;
+	ret = stop_sending_for_stream(ep, ctx, 0);
+	zassert_true(ret >= 0, "STOP_SENDING for an unknown peer stream must be ignored (%d)",
+		     ret);
+
+	ret = quic_connection_close(sock);
+	zassert_ok(ret, "Cannot close socket %d (%d)", sock, -errno);
+}
+
+ZTEST(net_socket_quic, test_488_token_replay_entry_survives_the_expiry_second)
+{
+	uint8_t nonce[8] = {
+		0x51, 0x3a, 0x7b, 0x00, 0x21, 0x9c, 0xde, 0x5f,
+	};
+
+	/* A token is still accepted during the second it expires, so its
+	 * replay entry must survive that second too. Retry with a fresh nonce
+	 * if the clock ticks over between the two claims, as that expires the
+	 * entry legitimately.
+	 */
+	for (int attempt = 0; attempt < 10; attempt++) {
+		uint64_t now;
+		bool replayed;
+
+		nonce[0] = (uint8_t)attempt;
+		now = quic_token_now_sec();
+
+		zassert_true(quic_token_claim_nonce(nonce, now),
+			     "First use of a live token must be accepted");
+		replayed = !quic_token_claim_nonce(nonce, now);
+
+		if (quic_token_now_sec() == now) {
+			zassert_true(replayed,
+				     "A token replayed in its expiry second must be rejected");
+			return;
+		}
+	}
+
+	zassert_unreachable("Clock ticked between the claims on every attempt");
+}
+
+ZTEST(net_socket_quic, test_489_cid_retirement_is_deferred_when_the_budget_runs_out)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	uint8_t payload[2 * CONFIG_QUIC_MAX_REPLIES_PER_PAYLOAD + 28];
+	uint8_t ping = QUIC_FRAME_TYPE_PING;
+	bool ack_only = false;
+	size_t pos = 0;
+	int ret;
+
+	/* Use the whole reply budget up with DATA_BLOCKED frames first. */
+	for (int i = 0; i < CONFIG_QUIC_MAX_REPLIES_PER_PAYLOAD; i++) {
+		payload[pos++] = QUIC_FRAME_TYPE_DATA_BLOCKED;
+		payload[pos++] = 0x00;
+	}
+	ep->rx_fc.max_data = 1000;
+
+	/* Then a NEW_CONNECTION_ID in the same payload retires the CID the
+	 * pool currently holds.
+	 */
+	ep->peer_cid_pool[0].active = true;
+	ep->peer_cid_pool[0].seq_num = 0;
+	ep->peer_cid_pool[0].cid_len = 8;
+
+	payload[pos++] = QUIC_FRAME_TYPE_NEW_CONNECTION_ID;
+	payload[pos++] = 0x01; /* Sequence number 1 */
+	payload[pos++] = 0x01; /* Retire prior to 1 */
+	payload[pos++] = 0x08; /* CID length */
+	for (int i = 0; i < 8; i++) {
+		payload[pos++] = (uint8_t)i; /* CID */
+	}
+	for (int i = 0; i < 16; i++) {
+		payload[pos++] = 0xa5; /* Stateless reset token */
+	}
+
+	ret = handle_crypto_level_packet(ep, QUIC_SECRET_LEVEL_APPLICATION,
+					 payload, pos, pos, &ack_only);
+	zassert_true(ret >= 0, "Payload handling failed (%d)", ret);
+
+	zassert_true(ep->peer_cid_pool[0].active, "New CID was not stored");
+	zassert_equal(ep->peer_cid_pool[0].seq_num, 1,
+		      "Pool slot should hold the new CID");
+	zassert_equal(ep->retire_backlog.count, 1,
+		      "An unsent retirement must be deferred, not dropped");
+	zassert_equal(ep->retire_backlog.seq[0], 0,
+		      "Wrong sequence number deferred");
+
+	/* The next payload flushes the backlog with its own budget. The send
+	 * fails on this unconnected test endpoint, so the retirement must
+	 * stay queued for a later attempt rather than be dropped.
+	 */
+	ret = handle_crypto_level_packet(ep, QUIC_SECRET_LEVEL_APPLICATION,
+					 &ping, 1, 1, &ack_only);
+	zassert_true(ret >= 0, "Payload handling failed (%d)", ret);
+	zassert_equal(ep->retire_backlog.count, 1,
+		      "A failed send must keep the retirement queued");
+}
+
+ZTEST(net_socket_quic, test_487_address_token_cannot_be_replayed)
+{
+	static const uint8_t orig_dcid[] = {
+		0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+	};
+	struct net_sockaddr_in addr = {
+		.sin_family = NET_AF_INET,
+		.sin_port = net_htons(4446),
+	};
+	struct quic_token_validation validation;
+	uint8_t token[CONFIG_QUIC_TOKEN_MAX_LEN];
+	uint8_t second[CONFIG_QUIC_TOKEN_MAX_LEN];
+	size_t token_len, second_len;
+	int ret;
+
+	ret = net_addr_pton(NET_AF_INET, REMOTE_ADDR_IPV4, &addr.sin_addr);
+	zassert_equal(ret, 0, "Failed to parse token address (%d)", ret);
+
+	ret = quic_build_address_token(QUIC_TOKEN_NEW,
+				       (struct net_sockaddr *)&addr,
+				       orig_dcid, sizeof(orig_dcid),
+				       token, sizeof(token), &token_len);
+	zassert_ok(ret, "Failed to build NEW_TOKEN (%d)", ret);
+
+	ret = quic_validate_address_token((struct net_sockaddr *)&addr,
+					  token, token_len, &validation);
+	zassert_ok(ret, "First use of the token must be accepted (%d)", ret);
+
+	/* Tokens travel in the clear, so an observer can copy one and send it
+	 * again from a spoofed address. The second use must be refused.
+	 */
+	ret = quic_validate_address_token((struct net_sockaddr *)&addr,
+					  token, token_len, &validation);
+	zassert_equal(ret, -EALREADY, "Replayed token must be refused (%d)", ret);
+
+	/* A freshly issued token for the same address still works, so the
+	 * check is on the token and not on the address.
+	 */
+	ret = quic_build_address_token(QUIC_TOKEN_NEW,
+				       (struct net_sockaddr *)&addr,
+				       orig_dcid, sizeof(orig_dcid),
+				       second, sizeof(second), &second_len);
+	zassert_ok(ret, "Failed to build second NEW_TOKEN (%d)", ret);
+
+	ret = quic_validate_address_token((struct net_sockaddr *)&addr,
+					  second, second_len, &validation);
+	zassert_ok(ret, "A newly issued token must still be accepted (%d)", ret);
+}
+
+ZTEST(net_socket_quic, test_490_new_token_cache_round_trip)
+{
+	struct net_sockaddr_in addr = {
+		.sin_family = NET_AF_INET,
+		.sin_port = net_htons(4545),
+	};
+	uint8_t token[] = { 0x01, 0x23, 0x45, 0x67, 0x89 };
+	uint8_t out[sizeof(token)] = { 0 };
+	size_t len;
+	int ret;
+
+	ret = net_addr_pton(NET_AF_INET, REMOTE_ADDR_IPV4, &addr.sin_addr);
+	zassert_equal(ret, 0, "Failed to parse token cache address (%d)", ret);
+
+	quic_token_cache_store((struct net_sockaddr *)&addr, token, sizeof(token));
+
+	len = quic_token_cache_take((struct net_sockaddr *)&addr, out, sizeof(out));
+	zassert_equal(len, sizeof(token), "Unexpected cached token length %zu", len);
+	zassert_mem_equal(out, token, sizeof(token), "Cached token mismatch");
+
+	len = quic_token_cache_take((struct net_sockaddr *)&addr, out, sizeof(out));
+	zassert_equal(len, 0U, "Token cache entry must be consumed after reuse");
+}
+
+ZTEST(net_socket_quic, test_495_new_token_cache_replaces_oldest_entry)
+{
+	struct net_sockaddr_in addrs[CONFIG_QUIC_TOKEN_CACHE_SIZE + 1];
+	uint8_t tokens[CONFIG_QUIC_TOKEN_CACHE_SIZE + 1][3];
+	uint8_t out[3] = { 0 };
+	size_t len;
+	int ret;
+
+	if (CONFIG_QUIC_TOKEN_CACHE_SIZE == 0U) {
+		ztest_test_skip();
+	}
+
+	for (size_t i = 0; i < ARRAY_SIZE(addrs); i++) {
+		addrs[i].sin_family = NET_AF_INET;
+		addrs[i].sin_port = net_htons(4500 + i);
+
+		ret = net_addr_pton(NET_AF_INET, REMOTE_ADDR_IPV4, &addrs[i].sin_addr);
+		zassert_equal(ret, 0, "Failed to parse token cache address (%d)", ret);
+
+		tokens[i][0] = (uint8_t)i;
+		tokens[i][1] = (uint8_t)(i + 1U);
+		tokens[i][2] = (uint8_t)(i + 2U);
+	}
+
+	for (size_t i = 0; i < CONFIG_QUIC_TOKEN_CACHE_SIZE; i++) {
+		quic_token_cache_store((struct net_sockaddr *)&addrs[i],
+				       tokens[i], sizeof(tokens[i]));
+	}
+
+	quic_token_cache_store((struct net_sockaddr *)&addrs[CONFIG_QUIC_TOKEN_CACHE_SIZE],
+			       tokens[CONFIG_QUIC_TOKEN_CACHE_SIZE],
+			       sizeof(tokens[CONFIG_QUIC_TOKEN_CACHE_SIZE]));
+
+	len = quic_token_cache_take((struct net_sockaddr *)&addrs[0], out, sizeof(out));
+	zassert_equal(len, 0U, "Oldest token cache entry must be replaced when cache is full");
+
+	for (size_t i = 1; i < CONFIG_QUIC_TOKEN_CACHE_SIZE; i++) {
+		memset(out, 0, sizeof(out));
+		len = quic_token_cache_take((struct net_sockaddr *)&addrs[i], out, sizeof(out));
+		zassert_equal(len, sizeof(tokens[i]), "Unexpected cached token length %zu", len);
+		zassert_mem_equal(out, tokens[i], sizeof(tokens[i]),
+				  "Cached token mismatch for peer %zu", i);
+	}
+
+	memset(out, 0, sizeof(out));
+	len = quic_token_cache_take((struct net_sockaddr *)&addrs[CONFIG_QUIC_TOKEN_CACHE_SIZE],
+				    out, sizeof(out));
+	zassert_equal(len, sizeof(tokens[CONFIG_QUIC_TOKEN_CACHE_SIZE]),
+		      "Replacement token was not stored for new peer");
+	zassert_mem_equal(out, tokens[CONFIG_QUIC_TOKEN_CACHE_SIZE],
+			  sizeof(tokens[CONFIG_QUIC_TOKEN_CACHE_SIZE]),
+			  "Replacement token mismatch for new peer");
+}
+
+static int quic_test_count_history_pn(struct quic_endpoint *ep, uint64_t pkt_num)
+{
+	int count = 0;
+
+	for (int i = 0; i < CONFIG_QUIC_SENT_PKT_HISTORY_SIZE; i++) {
+		struct quic_sent_pkt_info *info = &ep->recovery.sent_pkts[2][i];
+
+		if (info->in_flight && info->pkt_num == pkt_num) {
+			count++;
+		}
+	}
+
+	return count;
+}
+
+/* Test 496: the sent-packet history must not silently evict in-flight
+ * stream data entries. Losing one drops the annotation that releases the
+ * stream TX buffer when the packet is acknowledged, wedging the stream
+ * forever. Stream sends are gated on free slots beyond a reserve, recording
+ * prefers free slots, and a forced overwrite picks a victim that carries no
+ * stream annotation.
+ */
+ZTEST(net_socket_quic, test_496_sent_packet_history_keeps_stream_entries)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	const enum quic_secret_level level = QUIC_SECRET_LEVEL_APPLICATION;
+	const uint64_t control_pn = 3;
+	uint64_t pn;
+
+	quic_recovery_init(ep);
+
+	zassert_true(quic_recovery_tx_slot_available(ep, level),
+		     "Empty history must have room for stream data");
+
+	/* Fill the whole history with in-flight ack-eliciting packets */
+	for (pn = 0; pn < CONFIG_QUIC_SENT_PKT_HISTORY_SIZE; pn++) {
+		quic_recovery_on_packet_sent(ep, level, pn, 100, true, false, 0);
+	}
+
+	zassert_false(quic_recovery_tx_slot_available(ep, level),
+		      "Full history must refuse more stream data");
+
+	/* Annotate everything as stream data except one control packet */
+	for (int i = 0; i < CONFIG_QUIC_SENT_PKT_HISTORY_SIZE; i++) {
+		struct quic_sent_pkt_info *info = &ep->recovery.sent_pkts[2][i];
+
+		if (info->pkt_num != control_pn) {
+			info->has_stream_frame = true;
+			info->stream_id = 0;
+			info->stream_offset = info->pkt_num * 100;
+			info->stream_data_len = 100;
+		}
+	}
+
+	/* A control packet that cannot back off is recorded into the full
+	 * history: the victim must be the entry without a stream annotation.
+	 */
+	pn = CONFIG_QUIC_SENT_PKT_HISTORY_SIZE;
+	quic_recovery_on_packet_sent(ep, level, pn, 50, true, false, 0);
+
+	zassert_equal(quic_test_count_history_pn(ep, control_pn), 0,
+		      "The non-stream entry must be the eviction victim");
+	zassert_equal(quic_test_count_history_pn(ep, pn), 1,
+		      "The new packet must be recorded");
+
+	for (uint64_t old = 0; old < CONFIG_QUIC_SENT_PKT_HISTORY_SIZE; old++) {
+		if (old == control_pn) {
+			continue;
+		}
+
+		zassert_equal(quic_test_count_history_pn(ep, old), 1,
+			      "Stream entry pn=%" PRIu64 " was evicted", old);
+	}
+
+	/* Freeing slots up to the reserve is not enough for stream data */
+	for (int i = 0, freed = 0;
+	     i < CONFIG_QUIC_SENT_PKT_HISTORY_SIZE && freed < QUIC_SENT_PKT_HISTORY_RESERVE;
+	     i++) {
+		struct quic_sent_pkt_info *info = &ep->recovery.sent_pkts[2][i];
+
+		if (info->in_flight) {
+			info->in_flight = false;
+			freed++;
+		}
+	}
+
+	zassert_false(quic_recovery_tx_slot_available(ep, level),
+		      "The reserve slots must not be used for stream data");
+
+	/* One more free slot opens the gate again */
+	for (int i = 0; i < CONFIG_QUIC_SENT_PKT_HISTORY_SIZE; i++) {
+		struct quic_sent_pkt_info *info = &ep->recovery.sent_pkts[2][i];
+
+		if (info->in_flight) {
+			info->in_flight = false;
+			break;
+		}
+	}
+
+	zassert_true(quic_recovery_tx_slot_available(ep, level),
+		     "A slot beyond the reserve must open the gate");
+
+	/* Recording reuses a free slot instead of evicting in-flight state */
+	pn++;
+	quic_recovery_on_packet_sent(ep, level, pn, 50, true, false, 0);
+
+	for (uint64_t old = QUIC_SENT_PKT_HISTORY_RESERVE + 1;
+	     old < CONFIG_QUIC_SENT_PKT_HISTORY_SIZE; old++) {
+		if (old == control_pn) {
+			continue;
+		}
+
+		zassert_equal(quic_test_count_history_pn(ep, old), 1,
+			      "Stream entry pn=%" PRIu64 " lost to slot reuse", old);
+	}
+}
+
+/* Test 497: a lost stream entry awaiting retransmit must not be treated as a
+ * free slot. Between loss detection marking it (in_flight cleared,
+ * retransmit_pending set) and the retransmit queue draining it, the slot is
+ * the only record of the data to re-send. Counting it free or recording over
+ * it drops the retransmission and wedges the stream -- the same failure the
+ * in-flight protection exists to prevent, reached via a narrower window.
+ */
+ZTEST(net_socket_quic, test_497_sent_packet_history_keeps_pending_retransmit)
+{
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	const enum quic_secret_level level = QUIC_SECRET_LEVEL_APPLICATION;
+	const uint64_t lost_pn = 0;
+	struct quic_sent_pkt_info *pending = NULL;
+	int freed = 0;
+	uint64_t pn;
+
+	quic_recovery_init(ep);
+
+	/* Fill the whole history with in-flight ack-eliciting packets */
+	for (pn = 0; pn < CONFIG_QUIC_SENT_PKT_HISTORY_SIZE; pn++) {
+		quic_recovery_on_packet_sent(ep, level, pn, 100, true, false, 0);
+	}
+
+	/* Mark pn=lost_pn as a stream entry that loss detection has declared
+	 * lost and queued for retransmission but not yet drained: out of
+	 * flight, retransmit_pending, still carrying its stream annotation.
+	 */
+	for (int i = 0; i < CONFIG_QUIC_SENT_PKT_HISTORY_SIZE; i++) {
+		struct quic_sent_pkt_info *info = &ep->recovery.sent_pkts[2][i];
+
+		if (info->pkt_num == lost_pn) {
+			info->has_stream_frame = true;
+			info->stream_id = 0;
+			info->stream_offset = 0;
+			info->stream_data_len = 100;
+			info->in_flight = false;
+			info->retransmit_pending = true;
+			pending = info;
+			break;
+		}
+	}
+
+	zassert_not_null(pending, "Pending retransmit slot not found");
+
+	/* Free exactly the reserve worth of additional slots. The gate must
+	 * still be closed: the reserve is for control packets, and the pending
+	 * slot is occupied by an unretransmitted stream frame, not free.
+	 */
+	for (int i = 0; i < CONFIG_QUIC_SENT_PKT_HISTORY_SIZE &&
+			 freed < QUIC_SENT_PKT_HISTORY_RESERVE; i++) {
+		struct quic_sent_pkt_info *info = &ep->recovery.sent_pkts[2][i];
+
+		if (info->in_flight) {
+			info->in_flight = false;
+			freed++;
+		}
+	}
+
+	zassert_false(quic_recovery_tx_slot_available(ep, level),
+		      "A pending-retransmit slot must not count as a free slot");
+
+	/* Point the ring index at the pending slot and record a control
+	 * packet that cannot back off. Recording must skip the pending slot
+	 * and reuse one of the free reserve slots instead of dropping the
+	 * queued retransmission.
+	 */
+	ep->recovery.sent_pkts_idx[2] =
+		(uint16_t)(pending - &ep->recovery.sent_pkts[2][0]);
+
+	pn = CONFIG_QUIC_SENT_PKT_HISTORY_SIZE;
+	quic_recovery_on_packet_sent(ep, level, pn, 50, true, false, 0);
+
+	zassert_true(pending->retransmit_pending,
+		     "Pending retransmit slot was reused and its data dropped");
+	zassert_equal(pending->pkt_num, lost_pn,
+		      "Pending retransmit slot was overwritten");
+	zassert_equal(quic_test_count_history_pn(ep, pn), 1,
+		      "The new packet must be recorded in a free slot");
+}
+
+ZTEST(net_socket_quic, test_500_transport_params_validate_retry_ids)
+{
+	static const uint8_t original_dcid[] = {
+		0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+	};
+	static const uint8_t initial_scid[] = {
+		0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+	};
+	static const uint8_t retry_scid[] = {
+		0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
+	};
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	size_t pos = 0;
+	int ret;
+
+	ep->is_server = false;
+	ep->crypto.tls.is_initialized = true;
+	ep->token.client_initial_dcid_len = sizeof(original_dcid);
+	memcpy(ep->token.client_initial_dcid, original_dcid, sizeof(original_dcid));
+	ep->peer_cid_len = sizeof(initial_scid);
+	memcpy(ep->peer_cid, initial_scid, sizeof(initial_scid));
+	ep->token.retry_seen = true;
+	ep->token.retry_source_cid_len = sizeof(retry_scid);
+	memcpy(ep->token.retry_source_cid, retry_scid, sizeof(retry_scid));
+
+	pos += append_cid_transport_param(&ep->crypto.tls.peer_tp[pos],
+					  sizeof(ep->crypto.tls.peer_tp) - pos,
+					  QUIC_ORIGINAL_DESTINATION_CONNECTION_ID,
+					  original_dcid, sizeof(original_dcid));
+	pos += append_cid_transport_param(&ep->crypto.tls.peer_tp[pos],
+					  sizeof(ep->crypto.tls.peer_tp) - pos,
+					  QUIC_INITIAL_SOURCE_CONNECTION_ID,
+					  initial_scid, sizeof(initial_scid));
+	pos += append_cid_transport_param(&ep->crypto.tls.peer_tp[pos],
+					  sizeof(ep->crypto.tls.peer_tp) - pos,
+					  QUIC_RETRY_SOURCE_CONNECTION_ID,
+					  retry_scid, sizeof(retry_scid));
+	ep->crypto.tls.peer_tp_len = pos;
+
+	ret = parse_peer_transport_params(ep);
+	zassert_ok(ret, "Expected matching retry transport parameters (%d)", ret);
+
+	ep->peer_params.parsed = false;
+	ep->crypto.tls.peer_tp[pos - 1] ^= 0x01;
+
+	ret = parse_peer_transport_params(ep);
+	zassert_equal(ret, -EINVAL,
+		      "Mismatching retry transport parameters must fail (%d)", ret);
+}
+
+ZTEST(net_socket_quic, test_505_client_retry_rejects_duplicate_without_mutation)
+{
+	static const uint8_t initial_scid[] = {
+		0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+	};
+	static const uint8_t retry_scid[] = {
+		0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
+	};
+	static const uint8_t initial_token[] = { 0xa1, 0xa2 };
+	static const uint8_t new_retry_token[] = { 0xb1, 0xb2, 0xb3 };
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	struct quic_long_header_info info;
+	uint8_t packet[QUIC_AEAD_TAG_LEN];
+	int ret;
+
+	ep->is_server = false;
+	ep->crypto.tls.state = QUIC_TLS_STATE_WAIT_SERVER_HELLO;
+	ep->crypto.tls.client_hello_prepared = true;
+	ep->crypto.initial.initialized = true;
+	ep->token.retry_seen = true;
+	ep->token.initial_type = QUIC_TOKEN_NEW;
+	ep->token.initial_len = sizeof(initial_token);
+	memcpy(ep->token.initial, initial_token, sizeof(initial_token));
+	ep->peer_cid_len = sizeof(initial_scid);
+	memcpy(ep->peer_cid, initial_scid, sizeof(initial_scid));
+
+	build_test_retry_info(&info, packet, retry_scid, sizeof(retry_scid),
+			      new_retry_token, sizeof(new_retry_token));
+
+	ret = quic_client_handle_retry(ep, &info);
+	zassert_equal(ret, -EPROTO,
+		      "Duplicate Retry must be rejected before mutation (%d)", ret);
+	zassert_true(ep->crypto.initial.initialized,
+		     "Duplicate Retry must not discard Initial crypto");
+	zassert_true(ep->token.retry_seen,
+		     "Duplicate Retry must preserve existing retry_seen state");
+	zassert_equal(ep->token.initial_len, sizeof(initial_token),
+		      "Duplicate Retry must preserve existing token length");
+	zassert_mem_equal(ep->token.initial, initial_token, sizeof(initial_token),
+			  "Duplicate Retry must preserve existing token bytes");
+	zassert_equal(ep->peer_cid_len, sizeof(initial_scid),
+		      "Duplicate Retry must preserve peer CID length");
+	zassert_mem_equal(ep->peer_cid, initial_scid, sizeof(initial_scid),
+			  "Duplicate Retry must preserve peer CID");
+}
+
+ZTEST(net_socket_quic, test_510_client_retry_rejects_late_retry_without_mutation)
+{
+	static const uint8_t initial_scid[] = {
+		0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+	};
+	static const uint8_t new_retry_scid[] = {
+		0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58,
+	};
+	static const uint8_t initial_token[] = { 0xc1, 0xc2 };
+	static const uint8_t new_retry_token[] = { 0xd1, 0xd2, 0xd3 };
+	struct quic_endpoint *ep = reset_test_ep(&test_ep_a);
+	struct quic_long_header_info info;
+	uint8_t packet[QUIC_AEAD_TAG_LEN];
+	int ret;
+
+	ep->is_server = false;
+	ep->crypto.tls.state = QUIC_TLS_STATE_CONNECTED;
+	ep->crypto.tls.client_hello_prepared = true;
+	ep->crypto.initial.initialized = true;
+	ep->token.initial_type = QUIC_TOKEN_NEW;
+	ep->token.initial_len = sizeof(initial_token);
+	memcpy(ep->token.initial, initial_token, sizeof(initial_token));
+	ep->peer_cid_len = sizeof(initial_scid);
+	memcpy(ep->peer_cid, initial_scid, sizeof(initial_scid));
+
+	build_test_retry_info(&info, packet, new_retry_scid, sizeof(new_retry_scid),
+			      new_retry_token, sizeof(new_retry_token));
+
+	ret = quic_client_handle_retry(ep, &info);
+	zassert_equal(ret, -EPROTO,
+		      "Late Retry must be rejected before mutation (%d)", ret);
+	zassert_true(ep->crypto.initial.initialized,
+		     "Late Retry must not discard Initial crypto");
+	zassert_false(ep->token.retry_seen,
+		      "Late Retry must not mark retry_seen");
+	zassert_equal(ep->token.initial_len, sizeof(initial_token),
+		      "Late Retry must preserve existing token length");
+	zassert_mem_equal(ep->token.initial, initial_token, sizeof(initial_token),
+			  "Late Retry must preserve existing token bytes");
+	zassert_equal(ep->peer_cid_len, sizeof(initial_scid),
+		      "Late Retry must preserve peer CID length");
+	zassert_mem_equal(ep->peer_cid, initial_scid, sizeof(initial_scid),
+			  "Late Retry must preserve peer CID");
 }
 
 ZTEST_SUITE(net_socket_quic, NULL, setup, before, after, NULL);

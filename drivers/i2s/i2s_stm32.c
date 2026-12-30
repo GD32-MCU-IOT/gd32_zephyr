@@ -155,6 +155,7 @@ static int i2s_stm32_configure(const struct device *dev, enum i2s_dir dir,
 	struct i2s_stm32_data *const dev_data = dev->data;
 	/* For words greater than 16-bit the channel length is considered 32-bit */
 	const uint32_t channel_length = i2s_cfg->word_size > 16U ? 32U : 16U;
+	const uint32_t word_size_bytes = channel_length / 8;
 	/*
 	 * comply with the i2s_config driver remark:
 	 * When I2S data format is selected parameter channels is ignored,
@@ -230,16 +231,21 @@ static int i2s_stm32_configure(const struct device *dev, enum i2s_dir dir,
 		LL_I2S_DisableMasterClock(cfg->i2s);
 	}
 
+	stream->dma_cfg.source_data_size = word_size_bytes;
+	stream->dma_cfg.dest_data_size = word_size_bytes;
+	stream->dma_cfg.source_burst_length = word_size_bytes;
+	stream->dma_cfg.dest_burst_length = word_size_bytes;
+
 	/*
 	 * set I2S Data Format
 	 * 16-bit data extended on 32-bit channel length excluded
 	 */
 	if (i2s_cfg->word_size == 16U) {
-		LL_I2S_SetDataFormat(cfg->i2s, LL_I2S_DATAFORMAT_16B);
+		LL_I2S_SetDataFormat(cfg->i2s, STM32_I2S_DATA_FORMAT_16_BIT);
 	} else if (i2s_cfg->word_size == 24U) {
-		LL_I2S_SetDataFormat(cfg->i2s, LL_I2S_DATAFORMAT_24B);
+		LL_I2S_SetDataFormat(cfg->i2s, STM32_I2S_DATA_FORMAT_24_BIT);
 	} else if (i2s_cfg->word_size == 32U) {
-		LL_I2S_SetDataFormat(cfg->i2s, LL_I2S_DATAFORMAT_32B);
+		LL_I2S_SetDataFormat(cfg->i2s, STM32_I2S_DATA_FORMAT_32_BIT);
 	} else {
 		LOG_ERR("invalid word size");
 		return -EINVAL;
@@ -274,9 +280,9 @@ static int i2s_stm32_configure(const struct device *dev, enum i2s_dir dir,
 
 	/* set I2S clock polarity */
 	if ((i2s_cfg->format & I2S_FMT_CLK_FORMAT_MASK) == I2S_FMT_BIT_CLK_INV) {
-		LL_I2S_SetClockPolarity(cfg->i2s, LL_I2S_POLARITY_HIGH);
+		LL_I2S_SetClockPolarity(cfg->i2s, STM32_I2S_CLOCK_POLARITY_HIGH);
 	} else {
-		LL_I2S_SetClockPolarity(cfg->i2s, LL_I2S_POLARITY_LOW);
+		LL_I2S_SetClockPolarity(cfg->i2s, STM32_I2S_CLOCK_POLARITY_LOW);
 	}
 
 	stream->state = I2S_STATE_READY;
@@ -470,10 +476,6 @@ static DEVICE_API(i2s, i2s_stm32_driver_api) = {
 	.trigger = i2s_stm32_trigger,
 };
 
-#define STM32_DMA_NUM_CHANNELS		8
-static const struct device *active_dma_rx_channel[STM32_DMA_NUM_CHANNELS];
-static const struct device *active_dma_tx_channel[STM32_DMA_NUM_CHANNELS];
-
 static int reload_dma(const struct device *dev_dma, uint32_t channel,
 		      struct dma_config *dcfg, void *src, void *dst,
 		      uint32_t blk_size)
@@ -527,8 +529,6 @@ static int start_dma(const struct device *dev_dma, uint32_t channel,
 	return ret;
 }
 
-static const struct device *get_dev_from_rx_dma_channel(uint32_t dma_channel);
-static const struct device *get_dev_from_tx_dma_channel(uint32_t dma_channel);
 static void rx_stream_disable(struct stream *stream, const struct device *dev);
 static void tx_stream_disable(struct stream *stream, const struct device *dev);
 
@@ -536,7 +536,8 @@ static void tx_stream_disable(struct stream *stream, const struct device *dev);
 static void dma_rx_callback(const struct device *dma_dev, void *arg,
 			    uint32_t channel, int status)
 {
-	const struct device *dev = get_dev_from_rx_dma_channel(channel);
+	ARG_UNUSED(channel);
+	const struct device *dev = arg;
 	const struct i2s_stm32_cfg *cfg = dev->config;
 	struct i2s_stm32_data *const dev_data = dev->data;
 	struct stream *stream = &dev_data->rx;
@@ -608,7 +609,8 @@ rx_disable:
 static void dma_tx_callback(const struct device *dma_dev, void *arg,
 			    uint32_t channel, int status)
 {
-	const struct device *dev = get_dev_from_tx_dma_channel(channel);
+	ARG_UNUSED(channel);
+	const struct device *dev = arg;
 	const struct i2s_stm32_cfg *cfg = dev->config;
 	struct i2s_stm32_data *const dev_data = dev->data;
 	struct stream *stream = &dev_data->tx;
@@ -728,7 +730,7 @@ static int i2s_stm32_initialize(const struct device *dev)
 	const struct i2s_stm32_cfg *cfg = dev->config;
 	struct i2s_stm32_data *const dev_data = dev->data;
 	struct stream *stream = &dev_data->tx;
-	int ret, i;
+	int ret;
 
 	/* Initialize the variable used to handle the TX */
 	stream->tx_stop_for_drain = false;
@@ -740,9 +742,13 @@ static int i2s_stm32_initialize(const struct device *dev)
 		return -EIO;
 	}
 
-#if defined(SPI_CFG2_IOSWP)
+#ifdef CONFIG_STM32_HAL2
+	LL_I2S_EnableI2SMode(cfg->i2s);
+#endif
+
+#if DT_HAS_COMPAT_STATUS_OKAY(st_stm32h7_i2s)
 	if (cfg->ioswp) {
-		LL_SPI_EnableIOSwap(cfg->i2s);
+		LL_I2S_EnableIOSwap(cfg->i2s);
 	}
 #endif
 
@@ -755,11 +761,6 @@ static int i2s_stm32_initialize(const struct device *dev)
 
 	cfg->irq_config(dev);
 
-	for (i = 0; i < STM32_DMA_NUM_CHANNELS; i++) {
-		active_dma_rx_channel[i] = NULL;
-		active_dma_tx_channel[i] = NULL;
-	}
-
 	/* Get the binding to the DMA device */
 	if (!device_is_ready(dev_data->tx.dev_dma)) {
 		LOG_ERR("%s device not ready", dev_data->tx.dev_dma->name);
@@ -769,6 +770,9 @@ static int i2s_stm32_initialize(const struct device *dev)
 		LOG_ERR("%s device not ready", dev_data->rx.dev_dma->name);
 		return -ENODEV;
 	}
+
+	dev_data->rx.dma_cfg.user_data = (void *)dev;
+	dev_data->tx.dma_cfg.user_data = (void *)dev;
 
 	LOG_INF("%s inited", dev->name);
 
@@ -791,9 +795,6 @@ static int rx_stream_start(struct stream *stream, const struct device *dev)
 	} else {
 		LL_I2S_SetTransferMode(cfg->i2s, LL_I2S_MODE_SLAVE_RX);
 	}
-
-	/* remember active RX DMA channel (used in callback) */
-	active_dma_rx_channel[stream->dma_channel] = dev;
 
 	ret = start_dma(stream->dev_dma, stream->dma_channel,
 			&stream->dma_cfg,
@@ -850,9 +851,6 @@ static int tx_stream_start(struct stream *stream, const struct device *dev)
 		LL_I2S_SetTransferMode(cfg->i2s, LL_I2S_MODE_SLAVE_TX);
 	}
 
-	/* remember active TX DMA channel (used in callback) */
-	active_dma_tx_channel[stream->dma_channel] = dev;
-
 	ret = start_dma(stream->dev_dma, stream->dma_channel,
 			&stream->dma_cfg,
 			stream->mem_block, stream->src_addr_increment,
@@ -889,6 +887,8 @@ static void rx_stream_disable(struct stream *stream, const struct device *dev)
 {
 	const struct i2s_stm32_cfg *cfg = dev->config;
 
+	LL_I2S_Disable(cfg->i2s);
+
 	LL_I2S_DisableDMAReq_RX(cfg->i2s);
 #if DT_HAS_COMPAT_STATUS_OKAY(st_stm32h7_i2s)
 	LL_I2S_DisableIT_OVR(cfg->i2s);
@@ -903,15 +903,15 @@ static void rx_stream_disable(struct stream *stream, const struct device *dev)
 		k_mem_slab_free(stream->cfg.mem_slab, stream->mem_block);
 		stream->mem_block = NULL;
 	}
-
-	LL_I2S_Disable(cfg->i2s);
-
-	active_dma_rx_channel[stream->dma_channel] = NULL;
 }
 
 static void tx_stream_disable(struct stream *stream, const struct device *dev)
 {
 	const struct i2s_stm32_cfg *cfg = dev->config;
+
+	/* Wait for TX queue to drain before disabling */
+	k_busy_wait(100);
+	LL_I2S_Disable(cfg->i2s);
 
 	LL_I2S_DisableDMAReq_TX(cfg->i2s);
 #if DT_HAS_COMPAT_STATUS_OKAY(st_stm32h7_i2s)
@@ -927,32 +927,16 @@ static void tx_stream_disable(struct stream *stream, const struct device *dev)
 		k_mem_slab_free(stream->cfg.mem_slab, stream->mem_block);
 		stream->mem_block = NULL;
 	}
-
-	/* Wait for TX queue to drain before disabling */
-	k_busy_wait(100);
-	LL_I2S_Disable(cfg->i2s);
-
-	active_dma_tx_channel[stream->dma_channel] = NULL;
-}
-
-static const struct device *get_dev_from_rx_dma_channel(uint32_t dma_channel)
-{
-	return active_dma_rx_channel[dma_channel];
-}
-
-static const struct device *get_dev_from_tx_dma_channel(uint32_t dma_channel)
-{
-	return active_dma_tx_channel[dma_channel];
 }
 
 /* src_dev and dest_dev should be 'MEMORY' or 'PERIPHERAL'. */
 #define I2S_DMA_CHANNEL_INIT(index, dir, dir_cap, src_dev, dest_dev)		\
 	.dir = {								\
-		.dev_dma = DEVICE_DT_GET(STM32_DMA_CTLR(index, dir)),		\
+		.dev_dma = DEVICE_DT_GET(STM32_DT_INST_DMA_CTLR(index, dir)),	\
 		.dma_channel = DT_INST_DMAS_CELL_BY_NAME(index, dir, channel),	\
 		.dma_cfg = {							\
 			.block_count = 2,					\
-			.dma_slot = STM32_DMA_SLOT(index, dir, slot),		\
+			.dma_slot = STM32_DT_INST_DMA_SLOT(index, dir),		\
 			.channel_direction = src_dev##_TO_##dest_dev,		\
 			.source_data_size = 2,  /* 16bit default */		\
 			.dest_data_size = 2,    /* 16bit default */		\
@@ -960,15 +944,15 @@ static const struct device *get_dev_from_tx_dma_channel(uint32_t dma_channel)
 			.source_burst_length = 2,				\
 			.dest_burst_length = 2,					\
 			.channel_priority = STM32_DMA_CONFIG_PRIORITY(		\
-				STM32_DMA_CHANNEL_CONFIG(index, dir)),		\
+				STM32_DT_INST_DMA_CHANNEL_CONFIG(index, dir)),	\
 			.dma_callback = dma_##dir##_callback,			\
 		},								\
 		.src_addr_increment = STM32_DMA_CONFIG_##src_dev##_ADDR_INC(	\
-					STM32_DMA_CHANNEL_CONFIG(index, dir)),	\
+			STM32_DT_INST_DMA_CHANNEL_CONFIG(index, dir)),		\
 		.dst_addr_increment = STM32_DMA_CONFIG_##dest_dev##_ADDR_INC(	\
-					STM32_DMA_CHANNEL_CONFIG(index, dir)),	\
+			STM32_DT_INST_DMA_CHANNEL_CONFIG(index, dir)),		\
 		.fifo_threshold = STM32_DMA_FEATURES_FIFO_THRESHOLD(		\
-					STM32_DMA_FEATURES(index, dir)),	\
+			STM32_DT_INST_DMA_FEATURES(index, dir)),		\
 		.stream_start = dir##_stream_start,				\
 		.stream_disable = dir##_stream_disable,				\
 		.msgq = &dir##_##index##_queue,					\
@@ -992,10 +976,10 @@ static const struct device *get_dev_from_tx_dma_channel(uint32_t dma_channel)
 		.ioswp = DT_INST_PROP(index, ioswp),				\
 	};									\
 										\
-	K_MSGQ_DEFINE(rx_##index##_queue, sizeof(struct queue_item),		\
-		      CONFIG_I2S_STM32_RX_BLOCK_COUNT, 4);			\
-	K_MSGQ_DEFINE(tx_##index##_queue, sizeof(struct queue_item),		\
-		      CONFIG_I2S_STM32_TX_BLOCK_COUNT, 4);			\
+	K_MSGQ_DEFINE_STATIC_TYPE(rx_##index##_queue, struct queue_item,	\
+				  CONFIG_I2S_STM32_RX_BLOCK_COUNT);		\
+	K_MSGQ_DEFINE_STATIC_TYPE(tx_##index##_queue, struct queue_item,	\
+				  CONFIG_I2S_STM32_TX_BLOCK_COUNT);		\
 										\
 	static struct i2s_stm32_data i2s_stm32_data_##index = {			\
 		IF_ENABLED(DT_INST_DMAS_HAS_NAME(index, rx),			\

@@ -12,7 +12,6 @@ source "subsys/logging/Kconfig.template.log_config"
 config MULTITHREADING
 	bool "Multi-threading" if ARCH_HAS_SINGLE_THREAD_SUPPORT
 	default y
-	select RING_BUFFER
 	help
 	  If disabled, only the main thread is available, so a main() function
 	  must be provided. Interrupts are available. Kernel objects will most
@@ -81,6 +80,22 @@ config COOP_ENABLED
 config PREEMPT_ENABLED
 	def_bool (NUM_PREEMPT_PRIORITIES != 0)
 
+config MUTEX_DEADLOCK_DETECT
+	bool "Mutex deadlock detection"
+	depends on ASSERT
+	default y
+	help
+	  Detect mutex deadlock cycles at lock time for K_FOREVER waits.
+	  When a K_FOREVER lock attempt would form a cycle in the ownership
+	  chain and every cycle member also waits forever, an assertion is
+	  triggered. Cycles where any member has a finite timeout are not
+	  flagged since they recover naturally via -EAGAIN.
+
+	  This detection is part of the priority inheritance chain-walk and
+	  has no effect if CONFIG_PRIORITY_CEILING is set at or below the
+	  idle thread's priority, which disables priority inheritance (and
+	  this detection along with it).
+
 config PRIORITY_CEILING
 	int "Priority inheritance ceiling"
 	default -128
@@ -125,7 +140,7 @@ config SCHED_DEADLINE
 config MAIN_STACK_SIZE
 	int "Size of stack for initialization and main thread"
 	default 2048 if COVERAGE_GCOV
-	default 512 if ZTEST && !(RISCV || X86 || ARM || ARC || OPENRISC)
+	default 512 if ZTEST && !(RISCV || X86 || ARM || ARC || OPENRISC || HEXAGON)
 	default 1024
 	help
 	  When the initialization is complete, the thread executing it then
@@ -300,8 +315,7 @@ config SCHED_MULTIQ
 	  But it requires a fairly large RAM budget to store those list
 	  heads, and the limited features make it incompatible with
 	  features like deadline scheduling that need to sort threads
-	  more finely, and SMP affinity which need to traverse the list
-	  of threads.  Typical applications with small numbers of runnable
+	  more finely.  Typical applications with small numbers of runnable
 	  threads probably want the simple scheduler.
 
 endchoice # SCHED_ALGORITHM
@@ -335,6 +349,22 @@ config WAITQ_SIMPLE
 	  a few threads blocked on any single IPC primitive.
 
 endchoice # WAITQ_ALGORITHM
+
+config SEM_LOCK_STRIPES
+	int "Number of semaphore spinlock stripes" if SMP
+	default 1
+	range 1 256
+	help
+	  Number of spinlocks used to synchronize semaphore operations. This
+	  value must be a power of two. The default is one system-wide lock,
+	  which preserves the existing semaphore behavior and memory footprint.
+	  Non-SMP systems always use one lock.
+
+	  Additional stripes reduce serialization and hash collisions on SMP
+	  systems at the cost of additional static memory. Stripes are not
+	  individually cache-line aligned. With 4-byte spinlocks and a 64-byte
+	  cache line, 16 stripes fit within a single cache line. Increasing the
+	  count beyond 16 can also reduce cache-line contention.
 
 menu "Misc Kernel related options"
 
@@ -726,6 +756,8 @@ config SYS_CLOCK_TICKS_PER_SEC
 config SYS_CLOCK_HW_CYCLES_PER_SEC
 	int "System clock's h/w timer frequency"
 	default 0 if TIMER_READS_ITS_FREQUENCY_AT_RUNTIME
+	default $(dt_node_int_prop_int,/cpus/cpu@0,timebase-frequency) \
+		if $(dt_node_has_prop,/cpus/cpu@0,timebase-frequency)
 	depends on SYS_CLOCK_EXISTS
 	help
 	  This option specifies the frequency of the hardware timer used for the
@@ -752,6 +784,118 @@ config TIMEOUT_64BIT
 	  of overflowing the 32 bit word.  This feature also gates the
 	  availability of absolute timeout values (which require the
 	  extra precision).
+
+choice TIMEOUT_BACKEND
+	prompt "Timeout queue backend"
+	default TIMEOUT_BACKEND_DLIST
+	depends on SYS_CLOCK_EXISTS
+	help
+	  Selects the data structure used by the kernel timeout subsystem
+	  to track pending timeouts. All backends share the same front-end
+	  (kernel/timeout.c); they differ only in the queue representation
+	  and its performance trade-offs.
+
+config TIMEOUT_BACKEND_DLIST
+	bool "Sorted delta list"
+	help
+	  The original Zephyr backend: a doubly linked list sorted by
+	  expiry, each node storing a delta to its predecessor. Insertion
+	  is O(n), head removal O(1). No capacity limit and no extra static
+	  RAM. The right default for most systems.
+
+config TIMEOUT_BACKEND_MINHEAP
+	bool "Binary min-heap [EXPERIMENTAL]"
+	depends on TIMEOUT_64BIT
+	select EXPERIMENTAL
+	help
+	  A binary min-heap keyed on absolute expiry tick. Insertion and
+	  arbitrary removal are O(log n). Requires 64-bit timeouts and a
+	  fixed-capacity heap (CONFIG_TIMEOUT_HEAP_MAX_ENTRIES); overflow is
+	  a fatal error. Consider this when many timeouts are pending and
+	  insertion cost on the delta list dominates.
+
+config TIMEOUT_BACKEND_WHEEL
+	bool "Hierarchical timer wheel [EXPERIMENTAL]"
+	select EXPERIMENTAL
+	help
+	  A hierarchical timer wheel: O(1) insertion and removal for timeouts
+	  expiring within the next ~1024 ticks, with a sorted overflow list
+	  for anything beyond. Sift work is amortised at 32-tick boundaries.
+	  Best when many short-lived timeouts are pending. Costs ~1 KB of
+	  static state, so it is a poor fit for very small-RAM targets, and
+	  it does not guarantee same-tick firing order.
+
+config TIMEOUT_BACKEND_BUCKET
+	bool "Single-level bucketed delta list [EXPERIMENTAL]"
+	depends on TIMEOUT_64BIT
+	select EXPERIMENTAL
+	help
+	  A simpler relative of the timer wheel: one per-tick bucket list for
+	  the next CONFIG_TIMEOUT_BUCKET_LISTS ticks (O(1) insert/remove) plus
+	  a sorted overflow list for anything beyond (O(n) insert). Migration
+	  is on demand against the actual next event, so it imposes no
+	  tickless-idle floor. Requires 64-bit timeouts.
+
+config TIMEOUT_BACKEND_SKIPLIST
+	bool "Skip list [EXPERIMENTAL]"
+	depends on TIMEOUT_64BIT
+	select EXPERIMENTAL
+	help
+	  A Pugh skip list keyed on absolute expiry tick. Expected insertion
+	  and arbitrary removal are O(log n), the earliest timeout is O(1),
+	  and there is no capacity limit. Same-tick firing order is FIFO.
+	  Each pending timeout carries CONFIG_TIMEOUT_SKIPLIST_MAX_LEVEL
+	  forward pointers, sized for the worst case although the expected
+	  height is 2. At the default 8 levels struct _timeout is 88 bytes
+	  on a 64-bit target, against 32 for the delta list and 24 for the
+	  min-heap, and every k_thread, k_timer and delayable work item
+	  pays it. Requires 64-bit timeouts. Consider this when many
+	  timeouts are pending and a bounded heap is undesirable.
+
+endchoice # TIMEOUT_BACKEND
+
+config TIMEOUT_BUCKET_LISTS
+	int "Number of per-tick buckets for the bucketed backend"
+	depends on TIMEOUT_BACKEND_BUCKET
+	default 32
+	range 8 64
+	help
+	  Number of single-tick bucket lists (must be a power of two between 8
+	  and 64). Timeouts expiring within this many ticks get O(1) insertion;
+	  longer ones land in the sorted overflow list. Larger values widen
+	  the O(1) window at the cost of more static RAM (one list head each).
+	  Below 8 the plain delta-list backend is likely the better choice. The
+	  occupancy bitmap is a uint32_t for up to 32 buckets, a uint64_t beyond.
+
+config TIMEOUT_SKIPLIST_MAX_LEVEL
+	int "Maximum skip-list height"
+	depends on TIMEOUT_BACKEND_SKIPLIST
+	default 8
+	range 4 16
+	help
+	  Maximum number of forward-pointer levels in each timeout node.
+	  Height is drawn from a geometric(1/2) distribution, so expected
+	  search cost is O(log n) as long as this is at least log2 of the
+	  peak number of pending timeouts. Each extra level adds one pointer
+	  to every struct _timeout (k_timer, k_thread, delayable work, ...).
+	  8 levels cover a few hundred concurrent timeouts comfortably.
+
+config TIMEOUT_HEAP_MAX_ENTRIES
+	int "Maximum simultaneous pending timeouts in the heap"
+	depends on TIMEOUT_BACKEND_MINHEAP
+	default 128
+	help
+	  Static capacity of the timeout min-heap array.
+
+	  Set this to the peak number of simultaneously pending timeouts your
+	  application requires. As a starting point, count:
+	    - Active threads (each may have one pending timeout)
+	    - Active k_timer instances
+	    - Delayable work items
+	    - Network / socket timeouts
+
+	  Overflow causes k_panic() at runtime. If you see unexpected panics,
+	  increase this value and rebuild.
 
 config SYS_CLOCK_MAX_TIMEOUT_DAYS
 	int "Max timeout (in days) used in conversions"
@@ -844,6 +988,13 @@ config STACK_CANARIES_TLS
 	bool "Stack canaries using thread local storage"
 	depends on THREAD_LOCAL_STORAGE
 	depends on ARCH_HAS_STACK_CANARIES_TLS
+	# Clang's RISC-V backend rejects the -mstack-protector-guard=tls family of
+	# flags, so the canary cannot be anchored to the TLS base register. Without
+	# them Clang emits an absolute reference to the thread-local __stack_chk_guard
+	# symbol (which resolves to address 0), producing an image that faults in the
+	# prologue of the first canary-instrumented function. Disallow the
+	# combination so it cannot be selected into a silently broken build.
+	depends on !(RISCV && "$(TOOLCHAIN_VARIANT_COMPILER)" = "llvm")
 	help
 	  This option enables compiler stack canaries on TLS.
 
@@ -930,6 +1081,25 @@ config HW_SHADOW_STACK_ALLOW_REUSE
 endmenu
 
 rsource "userspace/Kconfig"
+
+config USE_SWITCH
+	bool "Use new-style _arch_switch instead of arch_swap"
+	depends on USE_SWITCH_SUPPORTED
+	help
+	  The _arch_switch() API is a lower level context switching
+	  primitive than the original arch_swap mechanism.  It is required
+	  for an SMP-aware scheduler, or if the architecture does not
+	  provide arch_swap.  In uniprocess situations where the
+	  architecture provides both, _arch_switch incurs more somewhat
+	  overhead and may be slower.
+
+config USE_SWITCH_SUPPORTED
+	bool
+	help
+	  Indicates whether _arch_switch() API is supported by the
+	  currently enabled platform. This option should be selected by
+	  platforms that implement it.
+
 rsource "smp/Kconfig"
 
 config TICKLESS_KERNEL
@@ -979,6 +1149,14 @@ config STATIC_INIT_GNU
 	  doesn't need any initializers, you can disable this option. The linker
 	  will emit an error if constructors are needed and this option has been
 	  disabled.
+
+config DEVICE_API_ASSERT
+	bool "Assert on DEVICE_API_GET"
+	default y
+	depends on ASSERT
+	help
+	  Enable asserts on DEVICE_API_GET checking for NULL pointers and
+	  device API type, disable to save some flash space.
 
 endmenu
 

@@ -8,6 +8,7 @@
 #include <st/u0/stm32u083Xc.dtsi>
 #include <st/u0/stm32u083mctx-pinctrl.dtsi>
 #include "arduino_r3_connector.dtsi"
+#include <zephyr/dt-bindings/sensor/stts22h.h>
 #include <zephyr/dt-bindings/input/input-event-codes.h>
 #include <zephyr/dt-bindings/input/stm32-tsc-defines.h>
 
@@ -21,6 +22,7 @@
 		zephyr,sram = &sram0;
 		zephyr,flash = &flash0;
 		zephyr,code-partition = &slot0_partition;
+		zephyr,system-timer = &lptim2;
 	};
 
 	leds: leds {
@@ -30,10 +32,22 @@
 			gpios = <&gpioc 13 GPIO_ACTIVE_HIGH>;
 			label = "User LD3";
 		};
+
+		blue_led_1: led_4 {
+			gpios = <&gpioa 5 GPIO_ACTIVE_HIGH>;
+			label = "User LD4";
+		};
+
+		red_led_1: led_5 {
+			gpios = <&gpiob 2 GPIO_ACTIVE_HIGH>;
+			label = "User LD5";
+		};
 	};
 
 	aliases {
 		led0 = &green_led_1;
+		led1 = &red_led_1;
+		led2 = &blue_led_1;
 	};
 };
 
@@ -72,16 +86,19 @@
 	apb1-prescaler = <1>;
 };
 
-&adc1 {
-	pinctrl-0 = <&adc1_in0_pc0 &adc1_in1_pc1>;
-	pinctrl-names = "default";
-	st,adc-clock-source = "ASYNC";
+&adc1_common {
 	clocks = <&rcc STM32_CLOCK(APB1_2, 20)>,
 		 <&rcc STM32_SRC_HSI ADC_SEL(2)>;
 	clock-names = "adcx", "adc_ker";
+	st,adc-clock-source = "ASYNC";
 	st,adc-prescaler = <4>;
 	status = "okay";
-	vref-mv = <3300>;
+};
+
+&adc1 {
+	pinctrl-0 = <&adc1_in0_pc0 &adc1_in1_pc1>;
+	pinctrl-names = "default";
+	status = "okay";
 };
 
 &dac1 {
@@ -91,15 +108,25 @@
 };
 
 &i2c1 {
-	pinctrl-0 = <&i2c1_scl_pa9 &i2c1_sda_pa10>;
+	pinctrl-0 = <&i2c1_scl_pb8 &i2c1_sda_pb7>;
 	pinctrl-names = "default";
+	scl-gpios = <&gpiob 8 GPIO_ACTIVE_HIGH>;
+	sda-gpios = <&gpiob 7 GPIO_ACTIVE_HIGH>;
 	status = "okay";
 	clock-frequency = <I2C_BITRATE_FAST>;
+
+	stts22h@3f {
+		compatible = "st,stts22h";
+		reg = <0x3f>;
+		sampling-rate = <STTS22H_100Hz>;
+	};
 };
 
 &i2c2 {
 	pinctrl-0 = <&i2c2_scl_pa7 &i2c2_sda_pa6>;
 	pinctrl-names = "default";
+	scl-gpios = <&gpioa 7 GPIO_ACTIVE_HIGH>;
+	sda-gpios = <&gpioa 6 GPIO_ACTIVE_HIGH>;
 	status = "okay";
 	clock-frequency = <I2C_BITRATE_FAST>;
 };
@@ -133,7 +160,7 @@
 	};
 };
 
-stm32_lp_tick_source: &lptim2 {
+&lptim2 {
 	clocks = <&rcc STM32_CLOCK(APB1, 30)>,
 		 <&rcc STM32_SRC_LSI LPTIM2_SEL(1)>;
 	status = "okay";
@@ -230,5 +257,9 @@ zephyr_udc0: &usb {
 &rng {
 	clocks = <&rcc STM32_CLOCK(AHB1, 18)>,
 		 <&rcc STM32_SRC_HSI48 CLK48_SEL(1)>;
+	status = "okay";
+};
+
+&aes {
 	status = "okay";
 };

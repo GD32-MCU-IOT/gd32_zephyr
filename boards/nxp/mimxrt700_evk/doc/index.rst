@@ -44,7 +44,7 @@ Hardware
 - 2.5D GPU with vector graphics acceleration and frame buffer compression
 - EZH-V using RISC-V core with additional SIMD/DSP instructions
 - Full openVG 1.1 support
-- Up to 720p@60FPS from on-chip SRAM
+- Up to 720p at 60 FPS from on-chip SRAM
 - LCD Interface + MIPI DSI
 - Integrated JPEG and PNG support
 - CSI 8/10/16-bit parallel (via FlexIO)
@@ -229,6 +229,38 @@ should see the following message in the terminal:
    *** Booting Zephyr OS v3.7.0 ***
    Hello World! mimxrt700_evk/mimxrt798s/cm33_cpu0
 
+SEGGER RTT Logging
+==================
+
+The CM33 CPU0 core has D-cache enabled on SRAM by default, which means a
+naive RTT buffer placed in regular ``.bss`` would be invisible to the
+debugger (CPU writes stay in D-cache and never reach physical SRAM that
+J-Link reads). The SoC layer automatically routes the SEGGER RTT control
+block and buffers into the Zephyr ``nocache`` region whenever
+:kconfig:option:`CONFIG_USE_SEGGER_RTT` is enabled, so no buffer-placement
+Kconfig or DTS overlay is needed.
+
+Enabling log output over RTT requires only the log backend:
+
+.. code-block:: cfg
+
+   CONFIG_USE_SEGGER_RTT=y
+   CONFIG_LOG_BACKEND_RTT=y
+
+When connecting with ``JLinkRTTViewer`` or ``JLinkRTTLogger``, set the
+**RTT Control Block** option to ``Address`` (not ``Auto Detection``) and
+enter the address of ``_SEGGER_RTT`` from the built linker map file:
+
+.. code-block:: console
+
+   $ grep " _SEGGER_RTT$" build/zephyr/zephyr.map
+                   0x30180260                _SEGGER_RTT
+
+The address sits in the Secure SRAM alias range (``0x30xxxxxx``) because
+:kconfig:option:`CONFIG_TRUSTED_EXECUTION_SECURE` is enabled in the board
+defconfig. J-Link's default RTT auto-search range only covers the Non-secure
+alias (``0x20xxxxxx``) and will fail to locate the control block otherwise.
+
 SD Card Support
 ***************
 
@@ -319,6 +351,49 @@ function. The display sample can be built for this module like so:
    :zephyr-app: samples/drivers/display
    :goals: build
    :compact:
+
+Flash Memory Configuration
+==========================
+
+By default the board boots and executes in place (XIP) from the on-board octal
+SPI NOR (MX25UM51345G) on XSPI0.
+
+Boards that have been reworked to populate the on-board Winbond W25Q512NW quad
+SPI NOR on XSPI0 instead are supported through the ``w25q512nw`` board revision,
+which selects the quad flash device, the matching boot flash configuration block
+(FCB) used by the boot ROM for XIP, and the corresponding XSPI0 clock setup. The
+spi flash sample can be built for this revision like so:
+
+.. zephyr-app-commands::
+   :board: mimxrt700_evk@w25q512nw/mimxrt798s/cm33_cpu0
+   :zephyr-app: samples/drivers/spi_flash
+   :west-args: -p always
+   :goals: build
+   :compact:
+
+The hardware rework routes XSPI0 to the W25Q512NW quad SPI NOR by changing the
+following resistors:
+
+- Removed: R396, R397, R400, R402
+- Populated: R386, R694, R695, R701, R707, R708
+
+Building without a revision qualifier selects the default ``mx25um51345g``
+revision, which targets the as-shipped octal flash.
+
+.. note::
+
+   The ``w25q512nw`` revision is flashed with LinkServer
+   (``west flash --runner linkserver``); the default J-Link runner does not
+   support this part. LinkServer drives the secure XSPI0 region through the
+   ``MIMXRT700_XSPI0_Quad_S.cfx`` flash algorithm, which is provided separately
+   by NXP. Copy it into ``<LinkServer>/binaries/Flash/``.
+
+   .. code-block:: shell
+
+      west flash --runner linkserver -- \
+        --override=/board/memory/1/flash-driver=MIMXRT700_XSPI0_Quad_S.cfx
+      # west flash --runner linkserver -- \
+      #   --override=/device/memory/5/flash-driver=MIMXRT700_XSPI0_Quad_S.cfx
 
 .. include:: ../../common/board-footer.rst.inc
 

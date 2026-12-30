@@ -416,6 +416,7 @@ int zvfs_close(int fd)
 			 * it via close2() call.
 			 */
 			res = fdtable[fd].vtable->close2(fdtable[fd].obj, fd);
+			zvfs_socket_close_hook(fd);
 		} else {
 			res = fdtable[fd].vtable->close(fdtable[fd].obj);
 		}
@@ -587,7 +588,7 @@ static ssize_t stdinout_read_vmeth(void *obj, void *buffer, size_t count)
 
 static ssize_t stdinout_write_vmeth(void *obj, const void *buffer, size_t count)
 {
-#if defined(CONFIG_NEWLIB_LIBC) || defined(CONFIG_ARCMWDT_LIBC)
+#if defined(CONFIG_PICOLIBC) || defined(CONFIG_NEWLIB_LIBC) || defined(CONFIG_ARCMWDT_LIBC)
 	return z_impl_zephyr_write_stdout(buffer, count);
 #else
 	return 0;

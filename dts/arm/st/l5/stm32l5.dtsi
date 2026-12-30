@@ -39,6 +39,7 @@
 			#address-cells = <1>;
 			#size-cells = <1>;
 			cpu-power-states = <&stop0 &stop1 &stop2>;
+			i-cache-line-size = <16>;
 
 			mpu: mpu@e000ed90 {
 				compatible = "arm,armv8m-mpu";
@@ -233,6 +234,7 @@
 			#address-cells = <1>;
 			#size-cells = <1>;
 			reg = <0x42020000 0x2000>;
+			ranges;
 
 			gpioa: gpio@42020000 {
 				compatible = "st,stm32-gpio";
@@ -383,7 +385,7 @@
 			compatible = "st,stm32-dma-v2";
 			#dma-cells = <3>;
 			reg = <0x40020000 0x400>;
-			interrupts = <29 0 30 0 31 0 32 0 33 0 34 0 35 0 36 0>;
+			interrupts = <29 0>, <30 0>, <31 0>, <32 0>, <33 0>, <34 0>, <35 0>, <36 0>;
 			clocks = <&rcc STM32_CLOCK(AHB1, 0)>;
 			dma-requests = <8>;
 			dma-offset = <0>;
@@ -394,7 +396,7 @@
 			compatible = "st,stm32-dma-v2";
 			#dma-cells = <3>;
 			reg = <0x40020400 0x400>;
-			interrupts = <80 0 81 0 82 0 83 0 84 0 85 0 86 0 87 0>;
+			interrupts = <80 0>, <81 0>, <82 0>, <83 0>, <84 0>, <85 0>, <86 0>, <87 0>;
 			clocks = <&rcc STM32_CLOCK(AHB1, 1)>;
 			dma-requests = <8>;
 			dma-offset = <8>;
@@ -508,6 +510,15 @@
 			nist-config = <0xf00d00>;
 			health-test-magic = <0x17590abc>;
 			health-test-config = <0xa2b3>;
+			status = "disabled";
+		};
+
+		hash: crypto@420c0400 {
+			compatible = "st,stm32-hash";
+			reg = <0x420c0400 0x400>;
+			clocks = <&rcc STM32_CLOCK(AHB2, 17)>;
+			resets = <&rctl STM32_RESET(AHB2, 17)>;
+			interrupts = <96 0>;
 			status = "disabled";
 		};
 
@@ -765,13 +776,14 @@
 			};
 		};
 
-		adc1: adc@42028000 {
+		adc12_common: adc@42028000 {
 			compatible = "st,stm32-adc";
-			reg = <0x42028000 0x100>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x42028000 0x400>;
+			ranges;
 			clocks = <&rcc STM32_CLOCK(AHB2, 13)>;
 			clock-names = "adcx";
-			interrupts = <37 0>;
-			#io-channel-cells = <1>;
 			st,adc-resolutions = <12 10 8 6>;
 			sampling-times = <3 7 13 25 48 93 248 641>;
 			st,adc-sequencer = "programmable";
@@ -781,29 +793,25 @@
 			st,adc-has-differential-support;
 			st,adc-has-injected-support;
 			status = "disabled";
-		};
 
-		adc2: adc@42028100 {
-			compatible = "st,stm32-adc";
-			reg = <0x42028100 0x100>;
-			clocks = <&rcc STM32_CLOCK(AHB2, 13)>;
-			clock-names = "adcx";
-			interrupts = <37 0>;
-			#io-channel-cells = <1>;
-			st,adc-resolutions = <12 10 8 6>;
-			sampling-times = <3 7 13 25 48 93 248 641>;
-			st,adc-sequencer = "programmable";
-			st,adc-oversampler = "minimal";
-			st,adc-internal-regulator = "startup-sw-delay";
-			st,adc-has-deep-powerdown;
-			st,adc-has-differential-support;
-			st,adc-has-injected-support;
-			status = "disabled";
+			adc1: adc@42028000 {
+				reg = <0x42028000 0x100>;
+				interrupts = <37 0>;
+				#io-channel-cells = <1>;
+				status = "disabled";
+			};
+
+			adc2: adc@42028100 {
+				reg = <0x42028100 0x100>;
+				interrupts = <37 0>;
+				#io-channel-cells = <1>;
+				status = "disabled";
+			};
 		};
 
 		fdcan1: can@4000a400 {
 			compatible = "st,stm32-fdcan";
-			reg = <0x4000a400 0x400>, <0x400ac000 0x350>;
+			reg = <0x4000a400 0x400>, <0x4000ac00 0x350>;
 			reg-names = "m_can", "message_ram";
 			clocks = <&rcc STM32_CLOCK(APB1_2, 9)>;
 			interrupts = <47 0>, <48 0>;
@@ -841,28 +849,60 @@
 			status = "disabled";
 		};
 
-		sai1_a: sai1@40015404 {
+		sai1: sai1@40015400 {
 			compatible = "st,stm32-sai";
 			#address-cells = <1>;
-			#size-cells = <0>;
-			reg = <0x40015404 0x20>;
+			#size-cells = <1>;
+			reg = <0x40015400 0x400>;
+			ranges;
 			clocks = <&rcc STM32_CLOCK(APB2, 21)>,
 				 <&rcc STM32_SRC_PLLSAI1_P SAI1_SEL(0)>;
-			dmas = <&dma1 1 37 (STM32_DMA_MODE_NORMAL | STM32_DMA_PRIORITY_HIGH |
-					    STM32_DMA_16BITS)>;
+			clock-names = "sai_ck", "sai_ker_ck";
 			status = "disabled";
+
+			sai1_a: sai1a@40015404 {
+				reg = <0x40015404 0x20>;
+				dmas = <&dma1 1 37 (STM32_DMA_16BITS | STM32_DMA_PRIORITY_HIGH)>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
+
+			sai1_b: sai1b@40015424 {
+				reg = <0x40015424 0x20>;
+				dmas = <&dma1 2 38 (STM32_DMA_16BITS | STM32_DMA_PRIORITY_HIGH)>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
 		};
 
-		sai1_b: sai1@40015424 {
+		sai2: sai2@40015800 {
 			compatible = "st,stm32-sai";
 			#address-cells = <1>;
-			#size-cells = <0>;
-			reg = <0x40015424 0x20>;
-			clocks = <&rcc STM32_CLOCK(APB2, 21)>,
-				 <&rcc STM32_SRC_PLLSAI1_P SAI1_SEL(0)>;
-			dmas = <&dma1 2 38 (STM32_DMA_MODE_NORMAL | STM32_DMA_PRIORITY_HIGH |
-					    STM32_DMA_16BITS)>;
+			#size-cells = <1>;
+			reg = <0x40015800 0x400>;
+			ranges;
+			clocks = <&rcc STM32_CLOCK(APB2, 22)>,
+				 <&rcc STM32_SRC_PLLSAI1_P SAI2_SEL(0)>;
+			clock-names = "sai_ck", "sai_ker_ck";
 			status = "disabled";
+
+			sai2_a: sai2a@40015804 {
+				reg = <0x40015804 0x20>;
+				dmas = <&dma1 1 39 (STM32_DMA_16BITS | STM32_DMA_PRIORITY_HIGH)>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
+
+			sai2_b: sai2b@40015824 {
+				reg = <0x40015824 0x20>;
+				dmas = <&dma1 2 40 (STM32_DMA_16BITS | STM32_DMA_PRIORITY_HIGH)>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
 		};
 
 		crc: crc@40023000 {
@@ -871,6 +911,58 @@
 			clocks = <&rcc STM32_CLOCK(AHB1, 12)>;
 			resets = <&rctl STM32_RESET(AHB1, 12)>;
 			status = "disabled";
+		};
+
+		dfsdm: dfsdm@40016000 {
+			compatible = "st,stm32-dfsdm";
+			reg = <0x40016000 0x400>;
+			clocks = <&rcc STM32_CLOCK(APB2, 24)>,
+				 <&rcc STM32_SRC_PLLSAI1_P NO_SEL>;
+			clock-names = "pclk", "aclk";
+			resets = <&rctl STM32_RESET(APB2, 24)>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+
+			pdm0: filter@0 {
+				compatible = "st,stm32-dfsdm-dmic";
+				reg = <0>;
+				interrupts = <102 0>;
+				filter-order = <5>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
+
+			pdm1: filter@1 {
+				compatible = "st,stm32-dfsdm-dmic";
+				reg = <1>;
+				interrupts = <103 0>;
+				filter-order = <5>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
+
+			pdm2: filter@2 {
+				compatible = "st,stm32-dfsdm-dmic";
+				reg = <2>;
+				interrupts = <104 0>;
+				filter-order = <5>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
+
+			pdm3: filter@3 {
+				compatible = "st,stm32-dfsdm-dmic";
+				reg = <3>;
+				interrupts = <105 0>;
+				filter-order = <5>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
 		};
 	};
 

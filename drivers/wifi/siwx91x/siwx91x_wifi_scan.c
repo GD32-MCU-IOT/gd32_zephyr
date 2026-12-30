@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <zephyr/logging/log.h>
+#include <zephyr/net/wifi_utils.h>
 
 #include <siwx91x_nwp.h>
 #include "siwx91x_wifi.h"
@@ -11,7 +12,7 @@
 
 #include "sl_rsi_utility.h"
 
-LOG_MODULE_DECLARE(siwx91x_wifi);
+LOG_MODULE_DECLARE(siwx91x_wifi, CONFIG_WIFI_LOG_LEVEL);
 
 #define SIWX91X_DEFAULT_PASSIVE_SCAN_DWELL_TIME 400
 
@@ -22,32 +23,36 @@ static void siwx91x_report_scan_res(struct siwx91x_dev *sidev, sl_wifi_scan_resu
 		int sl_val;
 		int z_val;
 	} security_convert[] = {
-		{ SL_WIFI_OPEN,            WIFI_SECURITY_TYPE_NONE    },
-		{ SL_WIFI_WEP,             WIFI_SECURITY_TYPE_WEP     },
-		{ SL_WIFI_WPA,             WIFI_SECURITY_TYPE_WPA_PSK },
-		{ SL_WIFI_WPA2,            WIFI_SECURITY_TYPE_PSK     },
-		{ SL_WIFI_WPA3,            WIFI_SECURITY_TYPE_SAE     },
-		{ SL_WIFI_WPA3_TRANSITION, WIFI_SECURITY_TYPE_SAE     },
-		{ SL_WIFI_WPA_ENTERPRISE,  WIFI_SECURITY_TYPE_EAP     },
-		{ SL_WIFI_WPA2_ENTERPRISE, WIFI_SECURITY_TYPE_EAP     },
+		{ SL_WIFI_OPEN,            WIFI_SECURITY_TYPE_NONE              },
+		{ SL_WIFI_WEP,             WIFI_SECURITY_TYPE_WEP               },
+		{ SL_WIFI_WPA,             WIFI_SECURITY_TYPE_WPA_PSK           },
+		{ SL_WIFI_WPA2,            WIFI_SECURITY_TYPE_PSK               },
+		{ SL_WIFI_WPA3,            WIFI_SECURITY_TYPE_SAE               },
+		{ SL_WIFI_WPA3_TRANSITION, WIFI_SECURITY_TYPE_WPA_AUTO_PERSONAL },
+		{ SL_WIFI_WPA_WPA2_MIXED,  WIFI_SECURITY_TYPE_WPA_AUTO_PERSONAL },
+		{ SL_WIFI_WPA_ENTERPRISE,  WIFI_SECURITY_TYPE_EAP               },
+		{ SL_WIFI_WPA2_ENTERPRISE, WIFI_SECURITY_TYPE_EAP               },
 	};
 	struct wifi_scan_result tmp = {
 		.channel = result->scan_info[item].rf_channel,
-		.rssi = result->scan_info[item].rssi_val,
+		/* WiSeConnect reports rssi_val as an unsigned magnitude, while
+		 * struct wifi_scan_result expects signed dBm.
+		 */
+		.rssi = -result->scan_info[item].rssi_val,
 		.ssid_length = strlen(result->scan_info[item].ssid),
 		.mac_length = sizeof(result->scan_info[item].bssid),
 		.security = WIFI_SECURITY_TYPE_UNKNOWN,
 		.mfp = WIFI_MFP_UNKNOWN,
-		.band = WIFI_FREQ_BAND_2_4_GHZ,
+		.band = WIFI_FREQ_BAND_UNKNOWN,
 	};
 
 	if (result->scan_count == 0) {
 		return;
 	}
 
-	if (result->scan_info[item].rf_channel <= 0 || result->scan_info[item].rf_channel > 14) {
+	tmp.band = wifi_utils_chan_to_band(tmp.channel);
+	if (tmp.band != WIFI_FREQ_BAND_2_4_GHZ) {
 		LOG_WRN("Unexpected scan result");
-		tmp.band = WIFI_FREQ_BAND_UNKNOWN;
 	}
 
 	memcpy(tmp.ssid, result->scan_info[item].ssid, tmp.ssid_length);
@@ -112,28 +117,27 @@ siwx91x_configure_scan_dwell_time(sl_wifi_scan_type_t scan_type, uint16_t dwell_
 
 	switch (scan_type) {
 	case SL_WIFI_SCAN_TYPE_ACTIVE:
-		ret = sl_si91x_configure_timeout(SL_SI91X_CHANNEL_ACTIVE_SCAN_TIMEOUT,
-						 dwell_time_active);
+		ret = sl_wifi_configure_timeout(SL_WIFI_ALL_INTERFACES,
+						SL_WIFI_CHANNEL_ACTIVE_SCAN_TIMEOUT,
+						dwell_time_active);
 		return ret;
 	case SL_WIFI_SCAN_TYPE_PASSIVE:
 		if (!dwell_time_passive) {
 			dwell_time_passive = SIWX91X_DEFAULT_PASSIVE_SCAN_DWELL_TIME;
 		}
-		ret = sl_si91x_configure_timeout(SL_SI91X_CHANNEL_PASSIVE_SCAN_TIMEOUT,
-						 dwell_time_passive);
+		ret = sl_wifi_configure_timeout(SL_WIFI_ALL_INTERFACES,
+						SL_WIFI_CHANNEL_PASSIVE_SCAN_TIMEOUT,
+						dwell_time_passive);
 		return ret;
 	case SL_WIFI_SCAN_TYPE_ADV_SCAN:
-		__ASSERT(advanced_scan_config, "advanced_scan_config cannot be NULL");
-
-		if (!dwell_time_active) {
-			dwell_time_active = CONFIG_WIFI_SILABS_SIWX91X_ADV_ACTIVE_SCAN_DURATION;
+		if (dwell_time_active || dwell_time_passive) {
+			LOG_DBG("Ignoring per-call dwell times for background scan; "
+				"using CONFIG_WIFI_SILABS_SIWX91X_ADV_*_SCAN_DURATION");
 		}
-		advanced_scan_config->active_channel_time = dwell_time_active;
-
-		if (!dwell_time_passive) {
-			dwell_time_passive = CONFIG_WIFI_SILABS_SIWX91X_ADV_PASSIVE_SCAN_DURATION;
-		}
-		advanced_scan_config->passive_channel_time = dwell_time_passive;
+		advanced_scan_config->active_channel_time =
+			CONFIG_WIFI_SILABS_SIWX91X_ADV_ACTIVE_SCAN_DURATION;
+		advanced_scan_config->passive_channel_time =
+			CONFIG_WIFI_SILABS_SIWX91X_ADV_PASSIVE_SCAN_DURATION;
 		return 0;
 	default:
 		return 0;
@@ -245,7 +249,7 @@ int siwx91x_scan(const struct device *dev,
 	if (IS_ENABLED(CONFIG_WIFI_MGMT_SCAN_SSID_FILT_MAX)) {
 		if (z_scan_config->ssids[0]) {
 			strncpy(ssid.value, z_scan_config->ssids[0], WIFI_SSID_MAX_LEN);
-			ssid.length = strlen(z_scan_config->ssids[0]);
+			ssid.length = strnlen(z_scan_config->ssids[0], WIFI_SSID_MAX_LEN);
 		}
 	}
 

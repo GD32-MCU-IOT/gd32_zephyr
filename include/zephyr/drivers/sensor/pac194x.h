@@ -4,19 +4,25 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
- /**
-  * @file
-  * @brief Header file for extended sensor API of PAC194x/PAC195x sensor
-  */
+/**
+ * @file
+ * @brief Header file for extended sensor API of PAC194x/PAC195x sensor
+ * @ingroup pac194x_interface
+ */
 
-#ifndef ZEPHYR_INCLUDE_DRIVERS_SENSORS_PAC194X_H
-#define ZEPHYR_INCLUDE_DRIVERS_SENSORS_PAC194X_H
+#ifndef ZEPHYR_INCLUDE_DRIVERS_SENSOR_PAC194X_H_
+#define ZEPHYR_INCLUDE_DRIVERS_SENSOR_PAC194X_H_
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #include <zephyr/drivers/sensor.h>
+
+/**
+ * @addtogroup pac194x_interface
+ * @{
+ */
 
 /** Additional attributes supported by the PAC194x/PAC195x */
 enum pac194x_sensor_attribute {
@@ -53,7 +59,7 @@ enum pac194x_sensor_attr_refresh_mode {
 
 /** Refresh commands for PAC194x/PAC195x */
 enum pac194x_sensor_attr_force_refresh_cmd {
-	/** Refresh only a singe PAC device. */
+	/** Refresh only a single PAC device. */
 	PAC194X_SENSOR_ATTR_FORCE_REFRESH_CMD_SINGLE = 0,
 	/** Refresh all PACs on the I2C bus at once. */
 	PAC194X_SENSOR_ATTR_FORCE_REFRESH_CMD_ALL,
@@ -97,8 +103,10 @@ enum pac194x_sensor_channel {
 	PAC194X_CHAN_ACC_COUNT,
 };
 
+/** @} */
+
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* ZEPHYR_INCLUDE_DRIVERS_SENSORS_PAC194X_H */
+#endif /* ZEPHYR_INCLUDE_DRIVERS_SENSOR_PAC194X_H_ */

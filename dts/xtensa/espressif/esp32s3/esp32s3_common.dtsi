@@ -37,6 +37,7 @@
 			clock-source = <ESP32_CPU_CLK_SRC_PLL>;
 			clock-frequency = <DT_FREQ_M(240)>;
 			xtal-freq = <DT_FREQ_M(40)>;
+			d-cache-line-size = <16>;
 		};
 
 		cpu1: cpu@1 {
@@ -46,6 +47,7 @@
 			clock-source = <ESP32_CPU_CLK_SRC_PLL>;
 			clock-frequency = <DT_FREQ_M(240)>;
 			xtal-freq = <DT_FREQ_M(40)>;
+			d-cache-line-size = <16>;
 		};
 
 		power-states {
@@ -53,7 +55,7 @@
 				compatible = "zephyr,power-state";
 				power-state-name = "standby";
 				min-residency-us = <1000>;
-				exit-latency-us = <50>;
+				exit-latency-us = <0>;
 			};
 
 			deep_sleep: deep_sleep {
@@ -96,6 +98,12 @@
 		#size-cells = <1>;
 		compatible = "simple-bus";
 		ranges;
+
+		instr_mem: memory@40378000 {
+			compatible = "zephyr,memory-region";
+			reg = <0x40378000 DT_SIZE_K(416)>;
+			zephyr,memory-region = "IRAM";
+		};
 
 		icache0: memory@42000000 {
 			compatible = "zephyr,memory-region";
@@ -431,7 +439,7 @@
 		};
 
 		usb_otg: usb_otg@60080000 {
-			compatible = "espressif,esp32-usb-otg", "snps,dwc2";
+			compatible = "espressif,esp32-usb-otg-fs", "snps,dwc2";
 			reg = <0x60080000 DT_SIZE_K(256)>;
 			status = "disabled";
 			interrupts = <USB_INTR_SOURCE IRQ_DEFAULT_PRIORITY 0>;
@@ -442,6 +450,11 @@
 			ghwcfg1 = <0x00000000>;
 			ghwcfg2 = <0x224dd930>;
 			ghwcfg4 = <0xd3f0a030>;
+			g-rx-fifo-size = <64>;
+			g-np-tx-fifo-size = <16>;
+			g-tx-fifo-size = <32 32 32 24>;
+			phy-dp-pin = <20>;
+			phy-dm-pin = <19>;
 		};
 
 		timer0: counter@6001f000 {
@@ -634,6 +647,16 @@
 			reg = <0x6003a000 0x1000>;
 			clocks = <&clock ESP32_AES_MODULE>;
 			status = "okay";
+		};
+
+		rmt: rmt@60016000 {
+			compatible = "espressif,esp32-rmt";
+			#pulse-io-cells = <1>;
+			reg = <0x60016000 0x1000>;
+			interrupts = <RMT_INTR_SOURCE IRQ_DEFAULT_PRIORITY 0>;
+			interrupt-parent = <&intc>;
+			clocks = <&clock ESP32_RMT_MODULE>;
+			status = "disabled";
 		};
 	};
 };

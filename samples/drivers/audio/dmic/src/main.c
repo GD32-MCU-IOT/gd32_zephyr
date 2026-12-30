@@ -27,7 +27,19 @@ LOG_MODULE_REGISTER(dmic_sample);
  */
 #define MAX_BLOCK_SIZE   BLOCK_SIZE(MAX_SAMPLE_RATE, 2)
 #define BLOCK_COUNT      4
-K_MEM_SLAB_DEFINE_STATIC(mem_slab, MAX_BLOCK_SIZE, BLOCK_COUNT, 4);
+
+/* Cache-line align the blocks so cache maintenance on one block cannot
+ * corrupt a neighbouring block
+ */
+#ifdef CONFIG_DCACHE_LINE_SIZE
+#define SLAB_ALIGN MAX(4, CONFIG_DCACHE_LINE_SIZE)
+#else
+#define SLAB_ALIGN 4
+#endif
+
+K_MEM_SLAB_DEFINE_STATIC(mem_slab, MAX_BLOCK_SIZE, BLOCK_COUNT, SLAB_ALIGN);
+
+static uint8_t capture_storage[BLOCK_COUNT * MAX_BLOCK_SIZE * 2];
 
 static int do_pdm_transfer(const struct device *dmic_dev,
 			   struct dmic_cfg *cfg,
@@ -52,7 +64,7 @@ static int do_pdm_transfer(const struct device *dmic_dev,
 
 	for (int i = 0; i < block_count; ++i) {
 		void *buffer;
-		uint32_t size;
+		size_t size;
 
 		ret = dmic_read(dmic_dev, 0, &buffer, &size, READ_TIMEOUT);
 		if (ret < 0) {
@@ -62,6 +74,11 @@ static int do_pdm_transfer(const struct device *dmic_dev,
 
 		LOG_INF("%d - got buffer %p of %u bytes", i, buffer, size);
 
+		if (size <= sizeof(capture_storage)) {
+			memcpy(capture_storage + i * size, buffer, size);
+		} else {
+			LOG_WRN_ONCE("capture_storage overflow");
+		}
 		k_mem_slab_free(&mem_slab, buffer);
 	}
 
@@ -76,7 +93,7 @@ static int do_pdm_transfer(const struct device *dmic_dev,
 
 int main(void)
 {
-	const struct device *const dmic_dev = DEVICE_DT_GET(DT_NODELABEL(dmic_dev));
+	const struct device *const dmic_dev = DEVICE_DT_GET(DT_ALIAS(dmic0));
 	int ret;
 
 	LOG_INF("DMIC sample");

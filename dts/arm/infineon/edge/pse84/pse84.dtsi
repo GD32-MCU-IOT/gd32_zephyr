@@ -1,6 +1,6 @@
 /*
- * Copyright (c) 2026 Infineon Technologies AG,
- * or an affiliate of Infineon Technologies AG.
+ * SPDX-FileCopyrightText: Copyright (c) 2026 Infineon Technologies AG,
+ * SPDX-FileCopyrightText: or an affiliate of Infineon Technologies AG. All rights reserved.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
@@ -13,13 +13,23 @@
 		reg = <0x24000000 0x100000>;
 	};
 
-	rram {
+	rram_controller: rram_controller@42200000 {
+		compatible = "infineon,rram-controller";
+		reg = <0x42200000 0x10000>;
 		#address-cells = <1>;
 		#size-cells = <1>;
+		ranges;
+		status = "disabled";
 
-		rram: rram@22000000 {
+		rram0: rram0@22000000 {
 			compatible = "soc-nv-flash";
 			reg = <0x22000000 DT_SIZE_K(512)>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0x0 0x22000000 DT_SIZE_K(512)>;
+			write-block-size = <16>;
+			erase-block-size = <16>;
+			status = "disabled";
 		};
 	};
 
@@ -59,6 +69,7 @@
 			gpio-controller;
 			ngpios = <2>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -79,6 +90,7 @@
 			gpio-controller;
 			ngpios = <1>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -89,6 +101,7 @@
 			gpio-controller;
 			ngpios = <2>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -109,6 +122,7 @@
 			gpio-controller;
 			ngpios = <1>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -119,6 +133,7 @@
 			gpio-controller;
 			ngpios = <8>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -129,6 +144,7 @@
 			gpio-controller;
 			ngpios = <8>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -139,6 +155,7 @@
 			gpio-controller;
 			ngpios = <8>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -149,6 +166,7 @@
 			gpio-controller;
 			ngpios = <4>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -159,6 +177,7 @@
 			gpio-controller;
 			ngpios = <8>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -169,6 +188,7 @@
 			gpio-controller;
 			ngpios = <8>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -179,6 +199,7 @@
 			gpio-controller;
 			ngpios = <6>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -189,6 +210,7 @@
 			gpio-controller;
 			ngpios = <8>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -199,6 +221,7 @@
 			gpio-controller;
 			ngpios = <8>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -209,6 +232,7 @@
 			gpio-controller;
 			ngpios = <8>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -219,6 +243,7 @@
 			gpio-controller;
 			ngpios = <8>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -229,6 +254,7 @@
 			gpio-controller;
 			ngpios = <8>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -239,6 +265,7 @@
 			gpio-controller;
 			ngpios = <2>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -249,6 +276,7 @@
 			gpio-controller;
 			ngpios = <2>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -259,6 +287,7 @@
 			gpio-controller;
 			ngpios = <8>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -269,6 +298,7 @@
 			gpio-controller;
 			ngpios = <8>;
 			status = "disabled";
+			wakeup-source;
 			#gpio-cells = <2>;
 		};
 
@@ -276,6 +306,7 @@
 			compatible = "infineon,lp-comp";
 			reg = <0x42880000 0x10000>;
 			status = "disabled";
+			wakeup-source;
 
 			lpcomp0_0: lpcomp0-0 {
 				compatible = "infineon,lp-comp-channel";
@@ -293,10 +324,69 @@
 		autanalog: analog@42e00000 {
 			compatible = "infineon,autanalog";
 			reg = <0x42e00000 0x100000>;
-			interrupts = <57 4>;
+			wakeup-source;
+			interrupts = <57 4>, <58 4>;
+			interrupt-names = "autanalog", "autanalog_fifo";
+			status = "disabled";
 			#address-cells = <1>;
 			#size-cells = <1>;
 			ranges;
+
+			ctb0: ctb0@0 {
+				compatible = "infineon,autanalog-ctb";
+				reg = <0x0 0x1000>;
+				status = "disabled";
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
+
+			ctb1: ctb1@10000 {
+				compatible = "infineon,autanalog-ctb";
+				reg = <0x10000 0x1000>;
+				status = "disabled";
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
+
+			ptcomp0: ptcomp@40000 {
+				compatible = "infineon,autanalog-ptcomp";
+				reg = <0x40000 0xf00>;
+				status = "disabled";
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
+
+			dac0: dac0@60000 {
+				compatible = "infineon,autanalog-ctdac";
+				reg = <0x60000 0x1000>;
+				clk-dst = <0x200>;
+				status = "disabled";
+				#io-channel-cells = <1>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				/* FW channel (default) */
+				channel@f {
+					reg = <15>;
+					zephyr,resolution = <12>;
+				};
+			};
+
+			dac1: dac1@70000 {
+				compatible = "infineon,autanalog-ctdac";
+				reg = <0x70000 0x1000>;
+				clk-dst = <0x201>;
+				status = "disabled";
+				#io-channel-cells = <1>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				/* FW channel (default): direct value writes via Zephyr DAC API */
+				channel@f {
+					reg = <15>;
+					zephyr,resolution = <12>;
+				};
+			};
 
 			adc0: adc0@80000 {
 				compatible = "infineon,autanalog-sar-adc";
@@ -305,20 +395,51 @@
 				status = "disabled";
 				#io-channel-cells = <1>;
 			};
+
+			prb0: prb@e0300 {
+				compatible = "infineon,autanalog-prb";
+				reg = <0xe0300 0x100>;
+				status = "disabled";
+				#address-cells = <1>;
+				#size-cells = <0>;
+			};
 		};
 
+		/* System-reserved: channels 0-3, 8-10; interrupts 0-2, 6-7.
+		 * ch0 and 1 are used for communication with the secure enclave
+		 * ch2 is used to monitor RRAM operations
+		 * ch3 is used to handle PDL semaphores
+		 * ch 8-9-10 are used by TF-M
+		 * intr0 and 1 are used for secure enclave purposes
+		 * intr2 is used for the RRAM
+		 * Application-usable: channels 4-7, 11-15; interrupts 3-5.
+		 */
 		ipc0: ipc@422a0000 {
 			compatible = "infineon,ipc";
 			reg = <0x422a0000 0x1200>;
 			status = "disabled";
-			#ipc-config-cells = <3>;
+			#ipc-config-cells = <2>;
+			channel-count = <16>;
+			interrupt-count = <8>;
+			channel-mask = <0xf8f0>;
+			interrupt-mask = <0x38>;
 		};
 
+		/* System-reserved: channels 0, 1, 15; interrupts 0-4.
+		 * ch0 is reserved
+		 * ch1 and 15 are used by SRF
+		 * intr 0-4 are used by SRF
+		 * Application-usable: channels 2-14; interrupts 5-7.
+		 */
 		ipc1: ipc@441d0000 {
 			compatible = "infineon,ipc";
 			reg = <0x441d0000 0x1200>;
 			status = "disabled";
-			#ipc-config-cells = <3>;
+			#ipc-config-cells = <2>;
+			channel-count = <16>;
+			interrupt-count = <8>;
+			channel-mask = <0x7ffc>;
+			interrupt-mask = <0xe0>;
 		};
 
 		scb0: scb@42990000 {
@@ -327,6 +448,7 @@
 			interrupts = <43 4>;
 			clk-dst = <0x100>;
 			status = "disabled";
+			wakeup-source;
 		};
 
 		scb2: scb@429a0000 {
@@ -429,6 +551,7 @@
 			reg = <0x4240c000 0x180>;
 			interrupts = <54 4>;
 			status = "disabled";
+			wakeup-source;
 		};
 
 		mcwdt0: mcwdt@4240d000 {
@@ -436,6 +559,7 @@
 			reg = <0x4240d000 0x40>;
 			interrupts = <55 4>;
 			status = "disabled";
+			wakeup-source;
 		};
 
 		mcwdt1: mcwdt@4240d040 {
@@ -443,6 +567,7 @@
 			reg = <0x4240d040 0x40>;
 			interrupts = <0 4>;
 			status = "disabled";
+			wakeup-source;
 		};
 
 		rtc0: rtc@42420000 {
@@ -451,6 +576,7 @@
 			interrupts = <56 4>;
 			alarms-count = <2>;
 			status = "disabled";
+			wakeup-source;
 		};
 
 		canfd0: canfd@42840000 {
@@ -468,7 +594,7 @@
 				reg-names = "m_can", "message_ram";
 				clk-dst = <0x10b>;
 				status = "disabled";
-				bosch,mram-cfg = <0x0 15 15 8 8 0 15 15>;
+				bosch,mram-cfg = <0x0 15 15 16 0 0 15 15>;
 				interrupts = <106 4>, <107 4>;
 				interrupt-names = "int0", "int1";
 			};
@@ -479,7 +605,7 @@
 				reg-names = "m_can", "message_ram";
 				clk-dst = <0x10c>;
 				status = "disabled";
-				bosch,mram-cfg = <0x1000 15 15 8 8 0 15 15>;
+				bosch,mram-cfg = <0x1000 15 15 16 0 0 15 15>;
 				interrupts = <108 4>, <109 4>;
 				interrupt-names = "int0", "int1";
 			};
@@ -1137,6 +1263,18 @@
 			};
 		};
 
+		axidmac: axidmac@441a0000 {
+			#dma-cells = <1>;
+			compatible = "infineon,mdma";
+			reg = <0x441a0000 0x1800>;
+			dma-channels = <4>;
+			interrupts = <98 4>,  /* CH0 */
+				     <99 4>,  /* CH1 */
+				     <100 4>, /* CH2 */
+				     <101 4>; /* CH3 */
+			status = "disabled";
+		};
+
 		dma0: dw@42270000 {
 			#dma-cells = <1>;
 			compatible = "infineon,dma";
@@ -1225,6 +1363,21 @@
 			status = "disabled";
 		};
 
+		crypto0: crypto@42440000 {
+			compatible = "infineon,mxcrypto";
+			reg = <0x42440000 0x10000>;
+
+			mxcrypto_trng: mxcrypto_trng {
+				compatible = "infineon,mxcrypto-trng";
+				status = "disabled";
+			};
+
+			mxcrypto_crypto: mxcrypto_crypto {
+				compatible = "infineon,mxcrypto-crypto";
+				status = "disabled";
+			};
+		};
+
 		dmic0: pdm@44400000 {
 			#address-cells = <1>;
 			#size-cells = <0>;
@@ -1286,6 +1439,9 @@
 			ghwcfg1 = <0x00000000>;
 			ghwcfg2 = <0x228fe052>;
 			ghwcfg4 = <0xe2103a20>;
+			g-rx-fifo-size = <543>;
+			g-np-tx-fifo-size = <64>;
+			g-tx-fifo-size = <768 768 768 768 768 768 768 752>;
 			status = "disabled";
 			mmio-peri-inst = <1>;
 			mmio-peri-group = <3>;
