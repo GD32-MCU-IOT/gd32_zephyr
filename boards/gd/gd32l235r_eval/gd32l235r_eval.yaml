@@ -13,6 +13,9 @@ toolchain:
 vendor: gd
 
 supported:
+  - dma
   - gpio
   - uart
   - flash
+  - i2c
+  - spi

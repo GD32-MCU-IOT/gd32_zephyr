@@ -235,6 +235,15 @@ static int spi_gd32_configure(const struct device *dev,
 		return -ENOTSUP;
 	}
 
+#if defined(CONFIG_SOC_SERIES_GD32G5X3) || defined(CONFIG_SOC_SERIES_GD32L23X)
+	uint8_t wordsz = SPI_WORD_SIZE_GET(config->operation);
+
+	/* Reject unsupported frame sizes before changing hardware state. */
+	if ((wordsz != 8U) && (wordsz != 16U)) {
+		return -ENOTSUP;
+	}
+#endif
+
 	SPI_CTL0(cfg->reg) &= ~SPI_CTL0_SPIEN;
 
 #if SPI_GD32_QUAD_ENABLED
@@ -335,17 +344,26 @@ static int spi_gd32_configure(const struct device *dev,
 #else  /* CONFIG_SOC_SERIES_GD32H73X_75X */
 	SPI_CTL0(cfg->reg) |= SPI_MASTER;
 	SPI_CTL0(cfg->reg) &= ~SPI_TRANSMODE_BDTRANSMIT;
-#if defined(CONFIG_SOC_SERIES_GD32G5X3)
-	SPI_CTL1(cfg->reg) &= ~SPI_CTL1_DZ;
-	if (SPI_WORD_SIZE_GET(config->operation) == 8) {
-		SPI_CTL1(cfg->reg) |= SPI_FRAMESIZE_8BIT;
-		SPI_CTL1(cfg->reg) |= SPI_CTL1_BYTEN; /* Enable byte access to FIFO */
-	} else if (SPI_WORD_SIZE_GET(config->operation) == 16) {
-		SPI_CTL1(cfg->reg) |= SPI_FRAMESIZE_16BIT;
-		SPI_CTL1(cfg->reg) &= ~SPI_CTL1_BYTEN; /* Half-word access */
+#if defined(CONFIG_SOC_SERIES_GD32G5X3) || defined(CONFIG_SOC_SERIES_GD32L23X)
+#if defined(CONFIG_SOC_SERIES_GD32L23X)
+	if (cfg->reg == SPI0) {
+#endif
+		SPI_CTL1(cfg->reg) &= ~SPI_CTL1_DZ;
+		if (wordsz == 8U) {
+			SPI_CTL1(cfg->reg) |= SPI_FRAMESIZE_8BIT;
+			SPI_CTL1(cfg->reg) |= SPI_CTL1_BYTEN;
+		} else {
+			SPI_CTL1(cfg->reg) |= SPI_FRAMESIZE_16BIT;
+			SPI_CTL1(cfg->reg) &= ~SPI_CTL1_BYTEN;
+		}
+#if defined(CONFIG_SOC_SERIES_GD32L23X)
 	} else {
-		return -ENOTSUP;
+		SPI_CTL0(cfg->reg) &= ~SPI_CTL0_FF16;
+		if (wordsz == 16U) {
+			SPI_CTL0(cfg->reg) |= SPI_CTL0_FF16;
+		}
 	}
+#endif
 #else
 	if (SPI_WORD_SIZE_GET(config->operation) == 8) {
 		SPI_CTL0(cfg->reg) |= SPI_FRAMESIZE_8BIT;
@@ -681,7 +699,8 @@ static int spi_gd32_transceive_impl(const struct device *dev,
 
 	ret = spi_gd32_configure(dev, config);
 	if (ret < 0) {
-		goto error;
+		spi_context_unlock_unconditionally(&data->ctx);
+		return ret;
 	}
 
 #if defined(CONFIG_SPI_GD32_DMA) && GD32_SPI_MANUAL_CACHE_COHERENCY_REQUIRED
@@ -713,7 +732,14 @@ static int spi_gd32_transceive_impl(const struct device *dev,
 
 	SPI_CTL0(cfg->reg) |= SPI_CTL0_SPIEN;
 
+#if defined(CONFIG_SOC_SERIES_GD32L23X)
+	/* Bytes per frame: spi_context counts frames, buffers hold bytes */
+	const uint8_t dfs = (SPI_WORD_SIZE_GET(config->operation) + 7U) / 8U;
+
+	spi_context_buffers_setup(&data->ctx, tx_bufs, rx_bufs, dfs);
+#else
 	spi_context_buffers_setup(&data->ctx, tx_bufs, rx_bufs, 1);
+#endif
 
 	spi_context_cs_control(&data->ctx, true);
 
@@ -769,7 +795,10 @@ dma_error:
 	/* SCB_CleanInvalidateDCache(); */
 #endif
 
+#if (defined(CONFIG_SPI_GD32_DMA) && GD32_SPI_MANUAL_CACHE_COHERENCY_REQUIRED) || \
+	SPI_GD32_QUAD_ENABLED
 error:
+#endif
 	spi_context_release(&data->ctx, ret);
 
 	return ret;

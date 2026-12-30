@@ -1,0 +1,10 @@
+/*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* PB1 must be left floating (led1/PA5 drives an LED). */
+&led1 {
+	gpios = <&gpiob 1 GPIO_ACTIVE_LOW>;
+};

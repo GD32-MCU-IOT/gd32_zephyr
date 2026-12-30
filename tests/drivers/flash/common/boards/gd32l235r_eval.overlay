@@ -1,0 +1,24 @@
+/*
+ * Copyright (c) 2026 GigaDevice Semiconductor Inc.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+/* Keep the on-board GD25Q16 out of the test; use on-chip flash0 instead. */
+&nor_flash {
+	status = "disabled";
+};
+
+&flash0 {
+	partitions {
+		compatible = "fixed-partitions";
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/* 16KB storage partition at the end of the 128KB on-chip flash. */
+		storage_partition: partition@1c000 {
+			label = "storage";
+			reg = <0x0001c000 DT_SIZE_K(16)>;
+		};
+	};
+};
