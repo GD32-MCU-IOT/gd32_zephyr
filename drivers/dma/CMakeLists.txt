@@ -1,3 +1,4 @@
+# Copyright (c) 2026 GigaDevice Semiconductor Inc.
 # SPDX-License-Identifier: Apache-2.0
 
 zephyr_syscall_header(${ZEPHYR_BASE}/include/zephyr/drivers/dma.h)
@@ -5,6 +6,7 @@ zephyr_syscall_header(${ZEPHYR_BASE}/include/zephyr/drivers/dma.h)
 zephyr_library()
 
 # zephyr-keep-sorted-start
+zephyr_library_sources_ifdef(CONFIG_DMAMUX_GD32 dmamux_gd32.c)
 zephyr_library_sources_ifdef(CONFIG_DMAMUX_STM32 dmamux_stm32.c)
 zephyr_library_sources_ifdef(CONFIG_DMA_AMD_ACP_HOST dma_amd_acp_host.c)
 zephyr_library_sources_ifdef(CONFIG_DMA_AMD_ACP_SDW dma_amd_acp_sdw.c)
@@ -15,7 +17,6 @@ zephyr_library_sources_ifdef(CONFIG_DMA_DW_AXI dma_dw_axi.c)
 zephyr_library_sources_ifdef(CONFIG_DMA_EMUL dma_emul.c)
 zephyr_library_sources_ifdef(CONFIG_DMA_ESP32 dma_esp32_gdma.c)
 zephyr_library_sources_ifdef(CONFIG_DMA_GD32 dma_gd32.c)
-zephyr_library_sources_ifdef(CONFIG_DMAMUX_GD32 dmamux_gd32.c)
 zephyr_library_sources_ifdef(CONFIG_DMA_INFINEON dma_infineon_dmac.c)
 zephyr_library_sources_ifdef(CONFIG_DMA_INFINEON_CAT1_HAL	dma_infineon.c)
 zephyr_library_sources_ifdef(CONFIG_DMA_INFINEON_CAT1_PDL	dma_infineon_pdl.c)

@@ -10,7 +10,7 @@ The GD32E535V-EVAL board is a hardware platform for prototyping with the
 GigaDevice GD32E535VE Arm Cortex-M33 MCU.
 
 The Zephyr board configuration enables the GD32E535VE SoC, USART0 console,
-GPIO, pin control, and clock control support.
+GPIO, I2C, SPI, DMA, pin control, and clock control support.
 
 Hardware
 ********
@@ -23,6 +23,11 @@ The following hardware is described by the current Zephyr board files:
 - LED1 to LED3 connected to PC9, PC10, and PC11
 - WAKEUP key on PA0, USER key on PA2, and TAMPER key on PC13
 - USART0 console with TX on PA9 and RX on PA10
+- AT24C02 EEPROM on I2C0 (PB8/PB9) at address 0x50; set JP15 and JP16 to I2C
+- GD25Q16 SPI NOR flash on SPI3 (PC7/PC8/PB2, CS on PB10); short JP17 pins 1-2
+- DMA0, DMA1 and DMAMUX, used by I2C0, SPI3 and USART1
+- USART1 on PB7 (TX) and PA3 (RX), disabled by default and enabled from an
+  overlay; these pins are shared with the OSPI PSRAM/flash nets
 
 Supported Features
 ==================

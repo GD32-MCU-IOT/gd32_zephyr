@@ -161,10 +161,6 @@ static int dmamux_gd32_configure(const struct device *dev, uint32_t channel,
 		return -ENODEV;
 	}
 
-	/* Store user callback for later routing */
-	data->callbacks[channel] = config->dma_callback;
-	data->user_data[channel] = config->user_data;
-
 	/* Create a copy of config to avoid modifying the caller's structure */
 	memcpy(&dma_cfg, config, sizeof(dma_cfg));
 
@@ -179,6 +175,10 @@ static int dmamux_gd32_configure(const struct device *dev, uint32_t channel,
 			map->dma_dev->name, map->dma_channel, ret);
 		return ret;
 	}
+
+	/* Commit callback routing only after the underlying configuration succeeds. */
+	data->callbacks[channel] = config->dma_callback;
+	data->user_data[channel] = config->user_data;
 
 	/* Set the request ID in DMAMUX hardware */
 	dmamux_gd32_set_request(cfg, channel, request_id);
